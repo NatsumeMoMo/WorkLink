@@ -8,10 +8,11 @@ use eframe::egui::{self, Color32, RichText, Vec2};
 use std::{
     fs::OpenOptions,
     os::windows::process::CommandExt,
+    process::Stdio,
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use windows_sys::Win32::{System::Threading::CREATE_NO_WINDOW, UI::WindowsAndMessaging::*};
 
 const BG: Color32 = Color32::from_rgb(12, 17, 24);
 const CARD: Color32 = Color32::from_rgb(22, 30, 42);
@@ -27,8 +28,13 @@ pub fn launch(store: &Store, args: &[&str]) -> Result<()> {
         .arg("--data-dir")
         .arg(&store.root)
         .args(args)
-        .creation_flags(0x08000000)
-        .spawn()?;
+        // GUI 已脱离控制台，继承原控制台句柄会使 Windows 拒绝创建子进程。
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .context("无法从工作台启动 WorkLink 子进程")?;
     Ok(())
 }
 
