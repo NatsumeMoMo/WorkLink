@@ -1,5 +1,5 @@
 use super::{
-    Button, Command, DesktopSwitched, Header, Input, Point, Quality, Size,
+    Button, Command, DesktopSwitched, Header, Input, MAX_PASTE_BYTES, Point, Quality, Size,
     capture::{self, Capture, DesktopBinding, Monitor},
     codec,
 };
@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeSet,
     mem::size_of,
-    sync::mpsc as sync,
+    sync::{Arc, mpsc as sync},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -30,6 +30,16 @@ static SESSION: Semaphore = Semaphore::const_new(1);
 struct Packet {
     header: Header,
     data: Vec<u8>,
+}
+
+struct Encoded {
+    packet: Packet,
+    pixels: Arc<Vec<u8>>,
+}
+
+struct PendingEncode {
+    generation: u32,
+    result: sync::Receiver<Result<Option<Encoded>>>,
 }
 
 impl From<Header> for Packet {
@@ -77,7 +87,7 @@ pub(super) async fn run(
         match worker {
             Ok(mut worker) => {
                 let hello = worker.monitor.describe(worker.epoch).map(|display| {
-                    serde_json::json!({"display": display, "capture": worker.capture.name(), "locked": worker.desktop.locked()})
+                    serde_json::json!({"display": display, "capture": worker.capture.name(), "locked": worker.desktop.locked(), "clipboard_text": !worker.desktop.locked()})
                 });
                 let reply = hello.map(Reply::ok).unwrap_or_else(Reply::error);
                 let ok = reply.ok;
@@ -147,7 +157,9 @@ struct Worker {
     source: Size,
     target: Size,
     epoch: u32,
-    previous: Option<Vec<u8>>,
+    previous: Option<Arc<Vec<u8>>>,
+    encoding: Option<PendingEncode>,
+    generation: u32,
     cursor: Option<Point>,
     credit: bool,
     commands: sync::Receiver<Command>,
@@ -193,7 +205,6 @@ impl Worker {
         let now = Instant::now();
         Ok(Self {
             input: Inject {
-                physical_keys: desktop.locked(),
                 keys: BTreeSet::new(),
                 buttons: Vec::new(),
             },
@@ -204,6 +215,8 @@ impl Worker {
             target,
             epoch: 1,
             previous: None,
+            encoding: None,
+            generation: 0,
             cursor: None,
             credit: false,
             commands,
@@ -232,6 +245,7 @@ impl Worker {
         self.capture = Capture::open(&self.monitor, self.target)?;
         let now = Instant::now();
         self.previous = None;
+        self.generation = self.generation.wrapping_add(1);
         self.capture_since = now;
         self.next_frame = now;
         self.last_change = now;
@@ -280,6 +294,9 @@ impl Worker {
                 if !self.desktop.can_input() {
                     return Err(DesktopSwitched.into());
                 }
+                if self.desktop.locked() && matches!(input, Input::Paste { .. }) {
+                    return self.input_notice("解锁后可以粘贴剪贴板文本".into());
+                }
                 if let Err(error) = self.input.apply(input) {
                     return self.input_notice(format!("{error:#}"));
                 }
@@ -287,7 +304,7 @@ impl Worker {
                 self.last_change = Instant::now();
                 self.next_frame = self
                     .next_frame
-                    .min(Instant::now() + self.quality.interval());
+                    .min(Instant::now() + Duration::from_millis(12));
             }
             Command::Input {
                 input: Input::Release,
@@ -343,17 +360,57 @@ impl Worker {
                 return Err(error);
             }
         };
-        if let Some((frame, data)) =
-            codec::encode(self.target, &pixels, self.previous.as_deref(), self.quality)?
+        let pixels = Arc::new(pixels);
+        let baseline = self.previous.clone();
+        let size = self.target;
+        let quality = self.quality;
+        let (send, result) = sync::sync_channel(1);
+        // 大帧压缩时保持采集线程可处理键鼠；始终只允许一帧进入编码。
+        tokio::task::spawn_blocking(move || {
+            let encoded = codec::encode(
+                size,
+                &pixels,
+                baseline.as_deref().map(Vec::as_slice),
+                quality,
+            )
+            .map(|result| {
+                result.map(|(frame, data)| Encoded {
+                    packet: Packet {
+                        header: Header::Frame { frame },
+                        data,
+                    },
+                    pixels,
+                })
+            });
+            let _ = send.send(encoded);
+        });
+        self.encoding = Some(PendingEncode {
+            generation: self.generation,
+            result,
+        });
+        Ok(())
+    }
+
+    fn publish_frame(&mut self) -> Result<()> {
+        let Some(pending) = &self.encoding else {
+            return Ok(());
+        };
+        let result = match pending.result.try_recv() {
+            Ok(result) => result,
+            Err(sync::TryRecvError::Empty) => return Ok(()),
+            Err(sync::TryRecvError::Disconnected) => anyhow::bail!("远控编码任务已结束"),
+        };
+        let generation = pending.generation;
+        self.encoding = None;
+        if generation == self.generation
+            && let Some(encoded) = result?
         {
             // 只以已经发出的画面为基准，带宽不足时跳过采样也不会遗漏更新。
+            self.desktop.check()?;
             self.outgoing
-                .try_send(Packet {
-                    header: Header::Frame { frame },
-                    data,
-                })
+                .try_send(encoded.packet)
                 .context("远控连接已关闭或接收端过慢")?;
-            self.previous = Some(pixels);
+            self.previous = Some(encoded.pixels);
             self.last_change = Instant::now();
             self.credit = false;
         }
@@ -365,6 +422,7 @@ impl Worker {
         let mut next_cursor = Instant::now();
         while !cancel.is_cancelled() {
             let now = Instant::now();
+            self.publish_frame()?;
             if now >= next_display {
                 self.desktop.check()?;
                 if !self.desktop.can_input() {
@@ -384,7 +442,7 @@ impl Worker {
                 }
                 next_cursor = now + Duration::from_millis(40);
             }
-            if self.credit && now >= self.next_frame {
+            if self.credit && self.encoding.is_none() && now >= self.next_frame {
                 self.capture_frame()?;
                 let interval = if self.last_change.elapsed() < Duration::from_millis(500) {
                     self.quality.interval()
@@ -393,19 +451,33 @@ impl Worker {
                 };
                 self.next_frame = now + interval;
             }
-            let deadline = if self.credit {
+            let deadline = if self.encoding.is_some() {
+                next_cursor.min(now + Duration::from_millis(4))
+            } else if self.credit {
                 next_cursor.min(self.next_frame)
             } else {
                 next_cursor
             };
-            match self
+            let command = match self
                 .commands
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             {
-                Ok(command) => self.command(command)?,
-                Err(sync::RecvTimeoutError::Timeout) => {}
+                Ok(command) => command,
+                Err(sync::RecvTimeoutError::Timeout) => continue,
                 Err(sync::RecvTimeoutError::Disconnected) => break,
+            };
+            let mut pending = command;
+            // 采集期间到达的旧坐标无需逐个重放，按下和释放仍按原顺序送达。
+            for _ in 0..31 {
+                let Ok(next) = self.commands.try_recv() else {
+                    break;
+                };
+                if !pending.is_motion() || !next.is_motion() {
+                    self.command(pending)?;
+                }
+                pending = next;
             }
+            self.command(pending)?;
         }
         Ok(())
     }
@@ -414,7 +486,6 @@ impl Worker {
 struct Inject {
     keys: BTreeSet<u16>,
     buttons: Vec<Button>,
-    physical_keys: bool,
 }
 
 impl Inject {
@@ -422,8 +493,8 @@ impl Inject {
         match input {
             Input::Move { at } => position(at)?,
             Input::Button { at, button, down } => {
-                position(at)?;
-                mouse_button(button, down)?;
+                let (flags, data) = button_event(button, down);
+                submit(&[absolute_mouse(at, flags, data)])?;
                 if down && !self.buttons.contains(&button) {
                     self.buttons.push(button);
                 } else if !down {
@@ -441,7 +512,7 @@ impl Inject {
             }
             Input::Key { vk, down } => {
                 ensure!((8..=254).contains(&vk), "按键代码无效");
-                virtual_key(vk, down, self.physical_keys)?;
+                virtual_key(vk, down)?;
                 if down {
                     self.keys.insert(vk);
                 } else {
@@ -461,18 +532,40 @@ impl Inject {
                     .collect();
                 submit(&inputs)?;
             }
+            Input::Paste { text } => self.paste(text)?,
             Input::Release => self.release(),
         }
         Ok(())
     }
 
+    fn paste(&self, text: String) -> Result<()> {
+        ensure!(
+            !text.is_empty() && text.len() <= MAX_PASTE_BYTES && !text.contains('\0'),
+            "剪贴板文本超长或包含 NUL"
+        );
+        let mut clipboard = arboard::Clipboard::new().context("无法打开远端剪贴板")?;
+        clipboard.set_text(text).context("无法写入远端剪贴板")?;
+        // 用目标应用自己的粘贴功能保留换行和 Unicode，也兼容正在使用的远端输入法。
+        let held = self.keys.contains(&VK_CONTROL);
+        let mut keys = Vec::with_capacity(4);
+        if !held {
+            keys.push(keyboard(VK_CONTROL, 0, 0));
+        }
+        keys.extend([keyboard(0x56, 0, 0), keyboard(0x56, 0, KEYEVENTF_KEYUP)]);
+        if !held {
+            keys.push(keyboard(VK_CONTROL, 0, KEYEVENTF_KEYUP));
+        }
+        submit(&keys)
+    }
+
     fn release(&mut self) {
         // 失焦或链路断开也要释放按下的组合键，避免远端一直保持 Ctrl 或拖动状态。
         for vk in std::mem::take(&mut self.keys) {
-            let _ = virtual_key(vk, false, self.physical_keys);
+            let _ = virtual_key(vk, false);
         }
         for button in self.buttons.drain(..) {
-            let _ = mouse_button(button, false);
+            let (flags, data) = button_event(button, false);
+            let _ = mouse(flags, data);
         }
     }
 }
@@ -484,13 +577,17 @@ impl Drop for Inject {
 }
 
 fn position(at: Point) -> Result<()> {
+    submit(&[absolute_mouse(at, 0, 0)])
+}
+
+fn absolute_mouse(at: Point, flags: MOUSE_EVENT_FLAGS, data: u32) -> INPUT {
     // 输入队列的绝对坐标按主屏归一化，与高 DPI 下的逻辑像素无关。
-    submit(&[mouse_input(
-        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
-        0,
+    mouse_input(
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | flags,
+        data,
         i32::from(at.x),
         i32::from(at.y),
-    )])
+    )
 }
 
 fn submit(inputs: &[INPUT]) -> Result<()> {
@@ -527,18 +624,16 @@ fn keyboard(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     }
 }
 
-fn virtual_key(vk: u16, down: bool, physical: bool) -> Result<()> {
+fn virtual_key(vk: u16, down: bool) -> Result<()> {
     let mut flags = if down { 0 } else { KEYEVENTF_KEYUP };
-    if physical {
-        // Windows 锁屏输入使用扫描码，避免登录组件忽略唤醒用的虚拟按键。
-        let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
-        if scan & 0xff != 0 && scan >> 8 != 0xe1 {
-            flags |= KEYEVENTF_SCANCODE;
-            if scan >> 8 == 0xe0 {
-                flags |= KEYEVENTF_EXTENDEDKEY;
-            }
-            return submit(&[keyboard(0, (scan & 0xff) as u16, flags)]);
+    // 扫描码让 Windows 输入法按目标机布局处理按键，也兼容锁屏输入。
+    let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
+    if scan & 0xff != 0 && scan >> 8 != 0xe1 {
+        flags |= KEYEVENTF_SCANCODE;
+        if scan >> 8 == 0xe0 {
+            flags |= KEYEVENTF_EXTENDEDKEY;
         }
+        return submit(&[keyboard(0, (scan & 0xff) as u16, flags)]);
     }
     if matches!(
         vk,
@@ -581,8 +676,8 @@ fn mouse_input(flags: MOUSE_EVENT_FLAGS, data: u32, dx: i32, dy: i32) -> INPUT {
     }
 }
 
-fn mouse_button(button: Button, down: bool) -> Result<()> {
-    let (flags, data) = match (button, down) {
+fn button_event(button: Button, down: bool) -> (MOUSE_EVENT_FLAGS, u32) {
+    match (button, down) {
         (Button::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
         (Button::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
         (Button::Right, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
@@ -593,6 +688,5 @@ fn mouse_button(button: Button, down: bool) -> Result<()> {
         (Button::Back, false) => (MOUSEEVENTF_XUP, 1),
         (Button::Forward, true) => (MOUSEEVENTF_XDOWN, 2),
         (Button::Forward, false) => (MOUSEEVENTF_XUP, 2),
-    };
-    mouse(flags, data)
+    }
 }

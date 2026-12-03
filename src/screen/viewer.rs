@@ -1,3 +1,4 @@
+use super::MAX_PASTE_BYTES;
 use super::{
     Button, Command, DESKTOP_SWITCHED, DesktopSwitched, Display, Header, Input, Point, Quality,
     Size, VERSION, codec::Decoded,
@@ -52,6 +53,7 @@ enum Event {
         display: Display,
         backend: String,
         locked: bool,
+        clipboard_text: bool,
     },
     Frame(Decoded),
     Display(Display),
@@ -102,6 +104,7 @@ async fn drive(
     let display: Display = serde_json::from_value(hello["display"].clone())?;
     let backend = hello["capture"].as_str().unwrap_or("").to_owned();
     let locked = hello["locked"].as_bool().unwrap_or(false);
+    let clipboard_text = hello["clipboard_text"].as_bool().unwrap_or(false);
     event(
         events,
         ctx,
@@ -109,6 +112,7 @@ async fn drive(
             display,
             backend,
             locked,
+            clipboard_text,
         },
     )
     .await?;
@@ -134,8 +138,16 @@ async fn drive(
         Ok::<(), anyhow::Error>(())
     };
     let write = async {
-        while let Some(command) = commands.recv().await {
-            protocol::write_json(&mut writer, &command).await?;
+        while let Some(mut pending) = commands.recv().await {
+            // 链路暂时繁忙时跳过旧坐标，离散输入和帧请求仍保持先后顺序。
+            for _ in 0..63 {
+                let Ok(next) = commands.try_recv() else { break };
+                if !pending.is_motion() || !next.is_motion() {
+                    protocol::write_json(&mut writer, &pending).await?;
+                }
+                pending = next;
+            }
+            protocol::write_json(&mut writer, &pending).await?;
         }
         Ok::<(), anyhow::Error>(())
     };
@@ -184,6 +196,8 @@ struct Viewer {
     notice_error: bool,
     backend: String,
     locked: bool,
+    clipboard_text: bool,
+    remote_ime: bool,
     retry_at: Option<Instant>,
     retries: u8,
     fullscreen: bool,
@@ -211,6 +225,8 @@ impl Viewer {
             notice_error: false,
             backend: String::new(),
             locked: false,
+            clipboard_text: false,
+            remote_ime: true,
             retry_at: None,
             retries: 0,
             fullscreen: false,
@@ -234,6 +250,7 @@ impl Viewer {
         self.notice.clear();
         self.backend.clear();
         self.locked = false;
+        self.clipboard_text = false;
         self.stats.clear();
         self.rate_at = Instant::now();
         self.rate_frames = 0;
@@ -279,7 +296,8 @@ impl Viewer {
 
     fn send(&mut self, command: Command) {
         if let Some(connection) = &self.connection
-            && connection.commands.try_send(command).is_err()
+            && let Err(error) = connection.commands.try_send(command)
+            && !matches!(&error, mpsc::error::TrySendError::Full(command) if command.is_motion())
         {
             self.end("远控连接中断或输入队列已满，请重新连接。".into());
         }
@@ -323,10 +341,12 @@ impl Viewer {
                     display,
                     backend,
                     locked,
+                    clipboard_text,
                 } => {
                     self.display = Some(display);
                     self.backend = backend;
                     self.locked = locked;
+                    self.clipboard_text = clipboard_text;
                     self.send(Command::Quality {
                         quality: self.quality,
                     });
@@ -400,6 +420,7 @@ impl Viewer {
     fn toolbar(&mut self, ctx: &egui::Context) {
         let mut resolution = None;
         let previous = self.quality;
+        let previous_ime = self.remote_ime;
         egui::TopBottomPanel::top("screen-toolbar")
             .frame(
                 egui::Frame::new()
@@ -441,6 +462,20 @@ impl Viewer {
                         })
                         .response
                         .on_hover_text("调整传回来的灰度画面大小");
+                    egui::ComboBox::from_id_salt("screen-ime")
+                        .selected_text(if self.remote_ime {
+                            "输入法 · 远端"
+                        } else {
+                            "输入法 · 本机"
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.remote_ime, true, "输入法 · 远端");
+                            ui.selectable_value(&mut self.remote_ime, false, "输入法 · 本机");
+                        })
+                        .response
+                        .on_hover_text(
+                            "远端模式可在画面内用 Shift 或 Ctrl+Shift 切换 Windows 输入法",
+                        );
                     if ui
                         .button(if self.fullscreen {
                             "退出全屏"
@@ -469,6 +504,15 @@ impl Viewer {
         }
         if let Some(size) = resolution {
             self.send(Command::Resolution { size });
+        }
+        if previous_ime != self.remote_ime && self.input.active {
+            self.input = InputState::default();
+            if let Some(epoch) = self.display.as_ref().map(|d| d.epoch) {
+                self.send(Command::Input {
+                    epoch,
+                    input: Input::Release,
+                });
+            }
         }
     }
 
@@ -542,26 +586,49 @@ impl Viewer {
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
             );
-            let actions = self.input.collect(ui.ctx(), rect);
-            if self.input.active {
-                let interacting = ui
-                    .ctx()
-                    .input(|i| i.pointer.hover_pos().is_some_and(|p| rect.contains(p)));
-                if let Some(at) = self.cursor {
-                    let point = rect.min
-                        + rect.size()
-                            * Vec2::new(f32::from(at.x) / 65535.0, f32::from(at.y) / 65535.0);
-                    paint_cursor(&ui.painter().with_clip_rect(rect), point);
-                    if interacting {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::None);
-                    }
-                }
-            } else if let Some(at) = self.cursor {
+            let actions = self.input.collect(ui.ctx(), rect, self.remote_ime);
+            let interacting = self.input.active
+                && ui.ctx().input(|i| {
+                    i.pointer.hover_pos().is_some_and(|p| rect.contains(p))
+                        || !self.input.buttons.is_empty()
+                });
+            // 本机光标立即响应，远端光标只在本机没有操作画面时绘制。
+            if !interacting && let Some(at) = self.cursor {
                 let point = rect.min
                     + rect.size() * Vec2::new(f32::from(at.x) / 65535.0, f32::from(at.y) / 65535.0);
                 paint_cursor(&ui.painter().with_clip_rect(rect), point);
             }
+            if !self.remote_ime && self.input.active {
+                let anchor = self.cursor.map_or(rect.center(), |at| {
+                    rect.min
+                        + rect.size()
+                            * Vec2::new(f32::from(at.x) / 65535.0, f32::from(at.y) / 65535.0)
+                });
+                let area = Rect::from_min_size(anchor, Vec2::splat(1.0));
+                ui.output_mut(|output| {
+                    output.ime = Some(egui::output::IMEOutput {
+                        rect: area,
+                        cursor_rect: area,
+                    })
+                });
+            }
             for input in actions {
+                if let Input::Paste { text } = &input {
+                    let notice = if self.locked {
+                        Some("解锁后可以粘贴剪贴板文本")
+                    } else if text.len() > MAX_PASTE_BYTES || text.contains('\0') {
+                        Some("剪贴板仅支持不含 NUL 的文本，单次最多 32 KiB")
+                    } else if !self.clipboard_text {
+                        Some("请更新目标机 WorkLink 以使用剪贴板粘贴")
+                    } else {
+                        None
+                    };
+                    if let Some(notice) = notice {
+                        self.notice = notice.into();
+                        self.notice_error = true;
+                        continue;
+                    }
+                }
                 self.send(Command::Input { epoch, input });
             }
         } else {
@@ -632,6 +699,7 @@ struct InputState {
     keys: BTreeSet<u16>,
     mods: [bool; 3],
     last: Option<Point>,
+    composing: bool,
 }
 
 impl InputState {
@@ -654,7 +722,7 @@ impl InputState {
         }
     }
 
-    fn collect(&mut self, ctx: &egui::Context, rect: Rect) -> Vec<Input> {
+    fn collect(&mut self, ctx: &egui::Context, rect: Rect, remote_ime: bool) -> Vec<Input> {
         let mut output = Vec::new();
         let (focused, events, modifiers) =
             ctx.input(|i| (i.focused, i.events.clone(), i.modifiers));
@@ -740,14 +808,23 @@ impl InputState {
                 }
                 egui::Event::Key {
                     key,
+                    physical_key,
                     pressed,
                     modifiers,
                     ..
-                } if key != Key::F11 => {
+                } if key != Key::F11 && (remote_ime || !self.composing) => {
                     self.modifiers(modifiers, &mut output);
+                    let key = if remote_ime {
+                        physical_key.unwrap_or(key)
+                    } else {
+                        key
+                    };
                     if let Some((vk, printable)) = key_code(key)
                         && (printable
-                            && (modifiers.ctrl || modifiers.alt || self.keys.contains(&vk))
+                            && (remote_ime
+                                || modifiers.ctrl
+                                || modifiers.alt
+                                || self.keys.contains(&vk))
                             || !printable)
                     {
                         if pressed {
@@ -758,12 +835,17 @@ impl InputState {
                         }
                     }
                 }
-                egui::Event::Text(text) | egui::Event::Ime(egui::ImeEvent::Commit(text))
-                    if !text.is_empty() =>
-                {
-                    for chunk in text_chunks(&text) {
-                        output.push(Input::Text { text: chunk.into() });
-                    }
+                egui::Event::Paste(text) if !text.is_empty() => output.push(Input::Paste { text }),
+                egui::Event::Ime(egui::ImeEvent::Preedit(text)) if !remote_ime => {
+                    self.composing = !text.is_empty();
+                }
+                egui::Event::Ime(egui::ImeEvent::Disabled) => self.composing = false,
+                egui::Event::Ime(egui::ImeEvent::Commit(text)) if !remote_ime => {
+                    self.composing = false;
+                    output.extend(text_chunks(&text).map(|text| Input::Text { text: text.into() }));
+                }
+                egui::Event::Text(text) if !remote_ime && !self.composing => {
+                    output.extend(text_chunks(&text).map(|text| Input::Text { text: text.into() }));
                 }
                 _ => {}
             }
@@ -837,6 +919,17 @@ fn key_code(key: Key) -> Option<(u16, bool)> {
         Key::F10 => 0x79,
         Key::F12 => 0x7b,
         Key::Space => return Some((0x20, true)),
+        Key::Semicolon | Key::Colon => return Some((0xba, true)),
+        Key::Equals | Key::Plus => return Some((0xbb, true)),
+        Key::Comma => return Some((0xbc, true)),
+        Key::Minus => return Some((0xbd, true)),
+        Key::Period => return Some((0xbe, true)),
+        Key::Slash | Key::Questionmark => return Some((0xbf, true)),
+        Key::Backtick => return Some((0xc0, true)),
+        Key::OpenBracket | Key::OpenCurlyBracket => return Some((0xdb, true)),
+        Key::Backslash | Key::Pipe => return Some((0xdc, true)),
+        Key::CloseBracket | Key::CloseCurlyBracket => return Some((0xdd, true)),
+        Key::Quote => return Some((0xde, true)),
         _ => {
             let name = key.name().as_bytes();
             if let [ch] = name
@@ -859,5 +952,29 @@ mod tests {
         assert_eq!(normalize(rect.center(), rect), Point { x: 32768, y: 32768 });
         assert_eq!(normalize(Pos2::ZERO, rect), Point { x: 0, y: 0 });
         assert_eq!(normalize(rect.max, rect), Point { x: 65535, y: 65535 });
+    }
+
+    #[test]
+    fn remote_ime_forwards_keys_without_local_text_and_preserves_paste() {
+        let events = vec![
+            egui::Event::Key {
+                key: Key::A,
+                physical_key: Some(Key::Q),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+            egui::Event::Text("a".into()),
+            egui::Event::Paste("中文\n第二行".into()),
+        ];
+        let ctx = egui::Context::default();
+        let mut input = InputState {
+            active: true,
+            ..Default::default()
+        };
+        let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+            let result = input.collect(ctx, Rect::from_min_size(Pos2::ZERO, Vec2::splat(400.0)), true);
+            assert!(matches!(result.as_slice(), [Input::Key { vk: 0x51, down: true }, Input::Paste { text }] if text == "中文\n第二行"));
+        });
     }
 }

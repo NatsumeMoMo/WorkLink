@@ -1,6 +1,6 @@
 [package]
 name = "worklink"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 rust-version = "1.88"
 description = "Personal bidirectional SSH and file transfer over an authenticated encrypted connection"
@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+arboard = { version = "3", default-features = false }
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 eframe = { version = "0.33", default-features = false, features = ["wgpu", "default_fonts"] }

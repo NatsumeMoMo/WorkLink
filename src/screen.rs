@@ -18,6 +18,7 @@ use tokio::{
 };
 
 pub const VERSION: u8 = 1;
+const MAX_PASTE_BYTES: usize = 32 * 1024;
 const DESKTOP_SWITCHED: &str = "screen_desktop_switched";
 const BROKER_NEEDED: &str = "screen_logon_desktop";
 
@@ -229,6 +230,9 @@ enum Input {
     Text {
         text: String,
     },
+    Paste {
+        text: String,
+    },
     Release,
 }
 
@@ -239,6 +243,18 @@ enum Command {
     Quality { quality: Quality },
     Resolution { size: Size },
     Input { epoch: u32, input: Input },
+}
+
+impl Command {
+    fn is_motion(&self) -> bool {
+        matches!(
+            self,
+            Self::Input {
+                input: Input::Move { .. },
+                ..
+            }
+        )
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
