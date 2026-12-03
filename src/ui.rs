@@ -13,11 +13,13 @@ use std::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-const BG: Color32 = Color32::from_rgb(14, 19, 29);
-const CARD: Color32 = Color32::from_rgb(23, 31, 46);
-const BLUE: Color32 = Color32::from_rgb(102, 161, 255);
-const GREEN: Color32 = Color32::from_rgb(76, 209, 160);
-const MUTED: Color32 = Color32::from_rgb(151, 165, 185);
+const BG: Color32 = Color32::from_rgb(12, 17, 24);
+const CARD: Color32 = Color32::from_rgb(22, 30, 42);
+const NAV: Color32 = Color32::from_rgb(17, 24, 34);
+const LINE: Color32 = Color32::from_rgb(43, 55, 69);
+const ACCENT: Color32 = Color32::from_rgb(111, 206, 194);
+const GREEN: Color32 = Color32::from_rgb(112, 212, 163);
+const MUTED: Color32 = Color32::from_rgb(153, 172, 193);
 const TITLE: &str = "WorkLink · 远程工作台";
 
 pub fn launch(store: &Store, args: &[&str]) -> Result<()> {
@@ -83,7 +85,7 @@ pub fn run(store: Store) -> Result<()> {
     Ok(())
 }
 
-fn configure(ctx: &egui::Context) {
+pub(crate) fn configure(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
     let mut fonts = egui::FontDefinitions::default();
     if let Some(bytes) = [
@@ -113,9 +115,15 @@ fn configure(ctx: &egui::Context) {
     visuals.panel_fill = BG;
     visuals.window_fill = CARD;
     visuals.extreme_bg_color = Color32::from_rgb(9, 14, 23);
-    visuals.selection.bg_fill = Color32::from_rgb(43, 78, 124);
-    visuals.widgets.inactive.bg_fill = CARD;
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(38, 53, 76);
+    visuals.selection.bg_fill = Color32::from_rgb(30, 72, 74);
+    visuals.selection.stroke.color = ACCENT;
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(31, 41, 56);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(42, 59, 73);
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, LINE);
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.6));
+    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(7);
+    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(7);
+    visuals.widgets.active.corner_radius = egui::CornerRadius::same(7);
     ctx.set_visuals(visuals);
     ctx.style_mut(|s| {
         s.spacing.item_spacing = Vec2::new(12.0, 12.0);
@@ -408,27 +416,13 @@ impl App {
         title(
             ui,
             "设备",
-            "一条连接，两个方向。SSH 客户端与 Agent 使用同一条加密隧道。",
+            "打开远控桌面、管理文件，或通过已有连接运行命令。",
         );
         let online = self
             .status
             .as_ref()
             .and_then(|v| v["peers"].as_array())
             .map_or(0, |p| p.iter().filter(|p| p["online"] == true).count());
-        ui.horizontal(|ui| {
-            metric(ui, "在线设备", &online.to_string());
-            metric(
-                ui,
-                "后台",
-                if self.status.is_some() {
-                    "运行中"
-                } else {
-                    "未连接"
-                },
-            );
-            metric(ui, "通道保护", "TLS 1.3 · 双向认证");
-        });
-        ui.add_space(12.0);
         if self.status.is_none() {
             ui.horizontal(|ui| {
                 if primary(ui, "启动用户后台").clicked() {
@@ -443,9 +437,19 @@ impl App {
             );
         }
         let peers = self.store.read().map(|c| c.peers).unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("已配对设备").strong());
+            ui.label(RichText::new(format!("{} / {} 在线", online, peers.len())).color(MUTED));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("添加设备").clicked() {
+                    self.tab = Tab::Pair;
+                }
+            });
+        });
         if peers.is_empty() {
             ui.add_space(24.0);
             card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.set_min_width(ui.available_width() - 4.0);
                 ui.set_min_height(210.0);
                 ui.vertical_centered(|ui| {
@@ -499,8 +503,18 @@ impl App {
                     )
                     .color(MUTED),
                 );
-                ui.horizontal(|ui| {
-                    if primary(ui, "打开 SSH 终端").clicked() {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(online, primary_button("远控桌面"))
+                        .on_disabled_hover_text("设备在线后可连接")
+                        .clicked()
+                    {
+                        self.message(launch(&self.store, &["screen", &peer.id]));
+                    }
+                    if ui
+                        .add_enabled(online, egui::Button::new("SSH 终端"))
+                        .clicked()
+                    {
                         self.peer = i;
                         self.open_terminal(false);
                     }
@@ -557,17 +571,22 @@ impl App {
                             ui.checkbox(&mut updated.allow.system, "SYSTEM");
                             ui.checkbox(&mut updated.allow.browser, "浏览器");
                             ui.checkbox(&mut updated.allow.desktop, "桌面控件与截图");
+                            ui.checkbox(&mut updated.allow.screen, "实时远控")
+                                .on_hover_text("允许此设备观看主屏并控制键鼠");
                         });
-                        if updated.endpoint != peer.endpoint
-                            || serde_json::to_string(&updated.allow).ok()
-                                != serde_json::to_string(&peer.allow).ok()
-                        {
+                        if updated.endpoint != peer.endpoint || updated.allow != peer.allow {
                             let id = peer.id.clone();
                             let result = self.store.update(|cfg| {
                                 if let Some(ep) = &updated.endpoint {
                                     crate::config::validate_endpoint(ep)?;
                                 }
-                                *cfg.peers.iter_mut().find(|p| p.id == id).unwrap() = updated;
+                                let peer = cfg
+                                    .peers
+                                    .iter_mut()
+                                    .find(|p| p.id == id)
+                                    .context("设备已经移除")?;
+                                peer.endpoint = updated.endpoint;
+                                peer.allow = updated.allow;
                                 Ok(())
                             });
                             self.message(result);
@@ -1066,7 +1085,7 @@ impl App {
                 .desired_width(f32::INFINITY),
         );
         if let Ok(invite) = Invitation::decode(&self.invite) {
-            ui.label(RichText::new(format!("对方设备：{}", invite.name)).color(BLUE));
+            ui.label(RichText::new(format!("对方设备：{}", invite.name)).color(ACCENT));
         }
         field(ui, "已核对的对方指纹", &mut self.fingerprint);
         field(ui, "对方公网入口（可空）", &mut self.endpoint);
@@ -1201,30 +1220,40 @@ impl eframe::App for App {
         self.poll();
         ctx.request_repaint_after(Duration::from_secs(1));
         egui::SidePanel::left("nav")
-            .exact_width(190.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(18, 25, 38))
-                    .inner_margin(20),
-            )
+            .exact_width(202.0)
+            .frame(egui::Frame::new().fill(NAV).inner_margin(20))
             .show(ctx, |ui| {
                 ui.add_space(12.0);
-                ui.label(RichText::new("W  WorkLink").size(24.0).strong().color(BLUE));
-                ui.label(RichText::new("你的设备，始终相连").small().color(MUTED));
-                ui.add_space(36.0);
+                ui.horizontal(|ui| {
+                    egui::Frame::new()
+                        .fill(ACCENT)
+                        .corner_radius(9)
+                        .inner_margin(7)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("W").size(17.0).strong().color(BG));
+                        });
+                    ui.label(RichText::new("WorkLink").size(22.0).strong());
+                });
+                ui.add_space(24.0);
                 for (tab, label) in [
                     (Tab::Devices, "设备"),
-                    (Tab::Files, "文件"),
+                    (Tab::Files, "文件传输"),
                     (Tab::Tasks, "终端与任务"),
                     (Tab::Automation, "浏览器与桌面"),
-                    (Tab::Pair, "配对"),
+                    (Tab::Pair, "设备配对"),
                     (Tab::Settings, "设置"),
                 ] {
                     ui.add_enabled_ui(self.initialized, |ui| {
                         if ui
                             .add_sized(
-                                [146.0, 40.0],
-                                egui::Button::new(label).selected(self.tab == tab),
+                                [ui.available_width(), 37.0],
+                                egui::Button::new(RichText::new(label).color(if self.tab == tab {
+                                    ACCENT
+                                } else {
+                                    MUTED
+                                }))
+                                .frame(self.tab == tab)
+                                .selected(self.tab == tab),
                             )
                             .clicked()
                         {
@@ -1234,7 +1263,7 @@ impl eframe::App for App {
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.label(
-                        RichText::new(format!("v{}  ·  Windows 11", env!("CARGO_PKG_VERSION")))
+                        RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
                             .small()
                             .color(MUTED),
                     );
@@ -1294,20 +1323,15 @@ fn title(ui: &mut egui::Ui, title: &str, subtitle: &str) {
 fn card() -> egui::Frame {
     egui::Frame::new()
         .fill(CARD)
-        .corner_radius(12)
+        .stroke(egui::Stroke::new(1.0_f32, LINE))
+        .corner_radius(14)
         .inner_margin(18)
 }
-fn metric(ui: &mut egui::Ui, label: &str, value: &str) {
-    card().show(ui, |ui| {
-        ui.vertical(|ui| {
-            ui.set_min_width(165.0);
-            ui.label(RichText::new(label).color(MUTED));
-            ui.label(RichText::new(value).size(20.0).strong());
-        });
-    });
-}
 fn primary(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add(egui::Button::new(RichText::new(text).color(Color32::from_rgb(10, 20, 35))).fill(BLUE))
+    ui.add(primary_button(text))
+}
+fn primary_button(text: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(text).strong().color(BG)).fill(ACCENT)
 }
 fn field(ui: &mut egui::Ui, label: &str, value: &mut String) {
     ui.horizontal(|ui| {
@@ -1360,7 +1384,7 @@ fn pick_file(save: bool) -> Option<std::path::PathBuf> {
     }
 }
 
-fn icon_pixels(size: usize) -> Vec<u8> {
+pub(crate) fn icon_pixels(size: usize) -> Vec<u8> {
     let mut rgba = vec![0u8; size * size * 4];
     for y in 0..size {
         for x in 0..size {

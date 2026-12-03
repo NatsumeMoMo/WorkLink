@@ -6,6 +6,7 @@ mod files;
 mod jobs;
 mod platform;
 mod protocol;
+mod screen;
 mod service;
 mod transport;
 mod ui;
@@ -149,6 +150,9 @@ enum Commands {
         action: ServiceCommand,
     },
     Gui,
+    Screen {
+        device: String,
+    },
     Tray,
     Browser(automation::cli::BrowserCli),
     Desktop(automation::cli::DesktopCli),
@@ -201,6 +205,8 @@ enum PeerCommand {
         browser: Option<bool>,
         #[arg(long)]
         desktop: Option<bool>,
+        #[arg(long)]
+        screen: Option<bool>,
     },
     Ssh {
         device: String,
@@ -276,7 +282,7 @@ fn main() {
     let cli = Cli::parse();
     let gui = matches!(
         &cli.command,
-        None | Some(Commands::Gui) | Some(Commands::Tray)
+        None | Some(Commands::Gui | Commands::Tray | Commands::Screen { .. })
     );
     if gui && std::env::var_os("WORKLINK_SCREENSHOT").is_none() {
         platform::detach_console();
@@ -320,6 +326,10 @@ fn run(cli: Cli) -> Result<i32> {
     match cli.command {
         None | Some(Commands::Gui) => {
             ui::run(store)?;
+            Ok(0)
+        }
+        Some(Commands::Screen { device }) => {
+            screen::viewer::run(store, device)?;
             Ok(0)
         }
         Some(Commands::Tray) => {
@@ -491,6 +501,7 @@ fn peer_command(store: &Store, command: PeerCommand) -> Result<()> {
             system,
             browser,
             desktop,
+            screen,
         } => {
             let id = store.peer(&device)?.id;
             store.update(|cfg| {
@@ -512,6 +523,9 @@ fn peer_command(store: &Store, command: PeerCommand) -> Result<()> {
                 }
                 if let Some(v) = desktop {
                     peer.allow.desktop = v;
+                }
+                if let Some(v) = screen {
+                    peer.allow.screen = v;
                 }
                 Ok(())
             })?;

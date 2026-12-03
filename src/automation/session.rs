@@ -19,9 +19,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 #[derive(Serialize, Deserialize)]
-struct Envelope {
-    peer: String,
-    request: Wire,
+#[serde(untagged)]
+pub enum SessionRequest {
+    Screen { screen_peer: String },
+    Task { peer: String, request: Wire },
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Record {
@@ -344,10 +345,10 @@ async fn connect(name: &str, owner: &str) -> Result<NamedPipeClient> {
     );
     Ok(pipe)
 }
-pub async fn forward(store: &Store, peer: &str, background: bool, request: Wire) -> Result<Value> {
+pub(crate) async fn connect_helper(store: &Store, background: bool) -> Result<NamedPipeClient> {
     let cfg = store.read()?;
     let name = pipe_name(store, background)?;
-    let mut pipe = match connect(&name, &cfg.owner_sid).await {
+    let pipe = match connect(&name, &cfg.owner_sid).await {
         Ok(pipe) => pipe,
         Err(error)
             if matches!(
@@ -386,9 +387,14 @@ pub async fn forward(store: &Store, peer: &str, background: bool, request: Wire)
         }
         Err(error) => return Err(error),
     };
+    Ok(pipe)
+}
+
+pub async fn forward(store: &Store, peer: &str, background: bool, request: Wire) -> Result<Value> {
+    let mut pipe = connect_helper(store, background).await?;
     protocol::write_json(
         &mut pipe,
-        &Envelope {
+        &SessionRequest::Task {
             peer: peer.into(),
             request,
         },
@@ -473,10 +479,24 @@ pub async fn run(store: Store, background: bool) -> Result<()> {
                 if let Ok(slot)=connections.clone().try_acquire_owned(){
                     let host=host.clone();handlers.spawn(async move {
                         let _slot=slot;let mut pipe=connected;
-                        let result=async {
-                            let envelope:Envelope=tokio::time::timeout(Duration::from_secs(10),protocol::read_json(&mut pipe)).await??;
-                            host.handle(&envelope.peer,envelope.request).await
-                        }.await;
+                        let request = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            protocol::read_json::<_, SessionRequest>(&mut pipe),
+                        ).await;
+                        let result = match request {
+                            Ok(Ok(SessionRequest::Screen { screen_peer })) if !host.background => {
+                                if let Err(error) = crate::screen::serve(
+                                    &host.results.store, &screen_peer, pipe, host.stop.clone()
+                                ).await {
+                                    tracing::debug!(%error, "remote screen ended");
+                                }
+                                return;
+                            }
+                            Ok(Ok(SessionRequest::Screen { .. })) => Err(anyhow::anyhow!("远控需要活动桌面")),
+                            Ok(Ok(SessionRequest::Task { peer, request })) => host.handle(&peer, request).await,
+                            Ok(Err(error)) => Err(error),
+                            Err(error) => Err(error.into()),
+                        };
                         let stopping=result.as_ref().is_ok_and(|v|v["stopping"]==true);
                         let reply=match result{Ok(value)=>Reply::ok(value),Err(error)=>Reply::error(format!("{error:#}"))};
                         let _=protocol::write_json(&mut pipe,&reply).await;

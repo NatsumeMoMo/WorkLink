@@ -20,6 +20,8 @@ pub struct Permissions {
     pub browser: bool,
     #[serde(default)]
     pub desktop: bool,
+    #[serde(default)]
+    pub screen: bool,
 }
 
 impl Default for Permissions {
@@ -31,6 +33,7 @@ impl Default for Permissions {
             system: false,
             browser: false,
             desktop: false,
+            screen: false,
         }
     }
 }

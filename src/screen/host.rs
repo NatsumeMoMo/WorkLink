@@ -1,0 +1,497 @@
+use super::{
+    Button, Command, Header, Input, Point, Quality, Size,
+    capture::{self, Capture, Monitor},
+    codec,
+};
+use crate::{
+    config::Store,
+    protocol::{self, Reply},
+};
+use anyhow::{Context, Result, ensure};
+use std::{
+    collections::BTreeSet,
+    mem::size_of,
+    sync::mpsc as sync,
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::AsyncWriteExt,
+    net::windows::named_pipe::NamedPipeServer,
+    sync::{Semaphore, mpsc, oneshot},
+};
+use tokio_util::sync::CancellationToken;
+use windows_sys::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::SetCursorPos};
+
+static SESSION: Semaphore = Semaphore::const_new(1);
+
+struct Packet {
+    header: Header,
+    data: Vec<u8>,
+}
+
+impl From<Header> for Packet {
+    fn from(header: Header) -> Self {
+        Self {
+            header,
+            data: vec![],
+        }
+    }
+}
+
+pub async fn serve(
+    store: &Store,
+    peer: &str,
+    mut pipe: NamedPipeServer,
+    stop: CancellationToken,
+) -> Result<()> {
+    let permit = match super::permitted(store, peer)
+        .and_then(|()| SESSION.try_acquire().context("目标机已有远控会话"))
+    {
+        Ok(permit) => permit,
+        Err(error) => {
+            protocol::write_json(&mut pipe, &Reply::error(error)).await?;
+            return Ok(());
+        }
+    };
+    let (commands, receive) = sync::sync_channel(128);
+    let (events, mut outgoing) = mpsc::channel(8);
+    let (ready, hello) = oneshot::channel();
+    let cancel = stop.child_token();
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    let worker_cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let _dpi = capture::DpiGuard::enter();
+        let worker = Worker::open(receive, events.clone());
+        match worker {
+            Ok(mut worker) => {
+                let hello = worker.monitor.describe(worker.epoch).map(|display| {
+                    serde_json::json!({"display": display, "capture": worker.capture.name()})
+                });
+                let reply = hello.map(Reply::ok).unwrap_or_else(Reply::error);
+                let ok = reply.ok;
+                if ready.send(reply).is_ok()
+                    && ok
+                    && let Err(error) = worker.run(&worker_cancel)
+                {
+                    let _ = events.try_send(
+                        Header::Closed {
+                            reason: format!("{error:#}"),
+                        }
+                        .into(),
+                    );
+                }
+            }
+            Err(error) => {
+                let _ = ready.send(Reply::error(error));
+            }
+        }
+    });
+    let hello = tokio::time::timeout(Duration::from_secs(15), hello).await??;
+    protocol::write_json(&mut pipe, &hello).await?;
+    if !hello.ok {
+        return Ok(());
+    }
+    let (mut reader, mut writer) = tokio::io::split(pipe);
+    let read = async {
+        loop {
+            let command: Command = protocol::read_json(&mut reader).await?;
+            // 队列满时结束会话，避免丢掉键盘或鼠标的释放事件。
+            commands
+                .try_send(command)
+                .context("远控输入队列已满或会话已结束")?;
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), anyhow::Error>(())
+    };
+    let write = async {
+        while let Some(packet) = outgoing.recv().await {
+            protocol::write_json(&mut writer, &packet.header).await?;
+            if !packet.data.is_empty() {
+                writer.write_all(&packet.data).await?;
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    let watch_permission = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            super::permitted(store, peer)?;
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), anyhow::Error>(())
+    };
+    tokio::select! {
+        _ = cancel.cancelled() => {}
+        result = read => { result?; }
+        result = write => { result?; }
+        result = watch_permission => { result?; }
+    }
+    Ok(())
+}
+
+struct Worker {
+    input: Inject,
+    capture: Capture,
+    monitor: Monitor,
+    quality: Quality,
+    source: Size,
+    target: Size,
+    epoch: u32,
+    previous: Option<Vec<u8>>,
+    cursor: Option<Point>,
+    credit: bool,
+    commands: sync::Receiver<Command>,
+    outgoing: mpsc::Sender<Packet>,
+    next_frame: Instant,
+    capture_since: Instant,
+    last_change: Instant,
+}
+
+impl Worker {
+    fn open(commands: sync::Receiver<Command>, outgoing: mpsc::Sender<Packet>) -> Result<Self> {
+        ensure!(capture::unlocked(), "目标机桌面处于锁定状态，请解锁后重连");
+        let monitor = Monitor::primary()?;
+        let source = monitor.size()?;
+        let quality = Quality::default();
+        let target = quality.dimensions(source);
+        let capture = Capture::open(&monitor, target)?;
+        let now = Instant::now();
+        Ok(Self {
+            input: Inject::default(),
+            monitor,
+            capture,
+            quality,
+            source,
+            target,
+            epoch: 1,
+            previous: None,
+            cursor: None,
+            credit: false,
+            commands,
+            outgoing,
+            next_frame: now,
+            capture_since: now,
+            last_change: now,
+        })
+    }
+
+    fn send(&self, header: Header) -> Result<()> {
+        self.outgoing
+            .try_send(header.into())
+            .context("远控连接已关闭或接收端过慢")?;
+        Ok(())
+    }
+
+    fn restart_capture(&mut self, source: Size) -> Result<()> {
+        self.source = source;
+        self.target = self.quality.dimensions(source);
+        // 先销毁旧的 duplication，避免同一输出上的资源限制阻止重新捕获。
+        self.capture = Capture::compatible(self.target)?;
+        self.capture = Capture::open(&self.monitor, self.target)?;
+        let now = Instant::now();
+        self.previous = None;
+        self.capture_since = now;
+        self.next_frame = now;
+        self.last_change = now;
+        Ok(())
+    }
+
+    fn display_changed(&mut self, size: Size) -> Result<()> {
+        self.input.release();
+        self.restart_capture(size)?;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.cursor = None;
+        self.send(Header::Display {
+            display: self.monitor.describe(self.epoch)?,
+        })
+    }
+
+    fn command(&mut self, command: Command) -> Result<()> {
+        match command {
+            Command::Next => {
+                self.credit = true;
+            }
+            Command::Quality { quality } if self.quality != quality => {
+                self.quality = quality;
+                self.restart_capture(self.source)?;
+            }
+            Command::Quality { .. } => {}
+            Command::Resolution { size } => {
+                ensure!(capture::unlocked(), "目标机桌面已锁定");
+                match self.monitor.resize(size) {
+                    Ok(()) => self.display_changed(self.monitor.size()?)?,
+                    Err(error) => self.send(Header::Notice {
+                        message: format!("{error:#}"),
+                        error: true,
+                    })?,
+                }
+            }
+            Command::Input { epoch, input } if epoch == self.epoch => {
+                ensure!(capture::unlocked(), "目标机桌面已锁定");
+                self.input.apply(input, self.source)?;
+                // 操作后尽快取新画面，避免静止阶段的低频轮询拖慢反馈。
+                self.last_change = Instant::now();
+                self.next_frame = self
+                    .next_frame
+                    .min(Instant::now() + self.quality.interval());
+            }
+            Command::Input {
+                input: Input::Release,
+                ..
+            } => self.input.release(),
+            Command::Input { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn capture_frame(&mut self) -> Result<()> {
+        ensure!(capture::unlocked(), "目标机桌面已锁定，请解锁后重连");
+        let result = self
+            .capture
+            .frame(self.source, self.target, self.previous.is_none());
+        let pixels = match result {
+            Ok(Some(pixels)) => pixels,
+            Ok(None)
+                if self.previous.is_some()
+                    || self.capture_since.elapsed() < Duration::from_secs(1) =>
+            {
+                return Ok(());
+            }
+            _ if self.capture.name() == "DXGI" => {
+                ensure!(capture::unlocked(), "目标机桌面已锁定");
+                self.capture = Capture::compatible(self.target)?;
+                self.send(Header::Notice {
+                    message: "当前显示驱动使用兼容捕获".into(),
+                    error: false,
+                })?;
+                self.capture
+                    .frame(self.source, self.target, true)?
+                    .context("无法获得桌面画面")?
+            }
+            Err(error) => return Err(error),
+            Ok(None) => return Ok(()),
+        };
+        if let Some((frame, data)) =
+            codec::encode(self.target, &pixels, self.previous.as_deref(), self.quality)?
+        {
+            // 只以已经发出的画面为基准，带宽不足时跳过采样也不会遗漏更新。
+            self.outgoing
+                .try_send(Packet {
+                    header: Header::Frame { frame },
+                    data,
+                })
+                .context("远控连接已关闭或接收端过慢")?;
+            self.previous = Some(pixels);
+            self.last_change = Instant::now();
+            self.credit = false;
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, cancel: &CancellationToken) -> Result<()> {
+        let mut next_display = Instant::now();
+        let mut next_cursor = Instant::now();
+        while !cancel.is_cancelled() {
+            let now = Instant::now();
+            if now >= next_display {
+                ensure!(capture::unlocked(), "目标机桌面已锁定，请解锁后重连");
+                let size = self.monitor.size()?;
+                if size != self.source {
+                    self.display_changed(size)?;
+                }
+                next_display = now + Duration::from_millis(500);
+            }
+            if now >= next_cursor {
+                let at = self.monitor.cursor(self.source);
+                if at != self.cursor && self.outgoing.capacity() > 3 {
+                    self.send(Header::Cursor { at })?;
+                    self.cursor = at;
+                }
+                next_cursor = now + Duration::from_millis(40);
+            }
+            if self.credit && now >= self.next_frame {
+                self.capture_frame()?;
+                let interval = if self.last_change.elapsed() < Duration::from_millis(500) {
+                    self.quality.interval()
+                } else {
+                    Duration::from_millis(150)
+                };
+                self.next_frame = now + interval;
+            }
+            let deadline = if self.credit {
+                next_cursor.min(self.next_frame)
+            } else {
+                next_cursor
+            };
+            match self
+                .commands
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok(command) => self.command(command)?,
+                Err(sync::RecvTimeoutError::Timeout) => {}
+                Err(sync::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Inject {
+    keys: BTreeSet<u16>,
+    buttons: Vec<Button>,
+}
+
+impl Inject {
+    fn apply(&mut self, input: Input, size: Size) -> Result<()> {
+        match input {
+            Input::Move { at } => position(at, size),
+            Input::Button { at, button, down } => {
+                position(at, size);
+                mouse_button(button, down);
+                if down && !self.buttons.contains(&button) {
+                    self.buttons.push(button);
+                } else if !down {
+                    self.buttons.retain(|&value| value != button);
+                }
+            }
+            Input::Wheel { at, dx, dy } => {
+                position(at, size);
+                if dy != 0 {
+                    mouse(MOUSEEVENTF_WHEEL, i32::from(dy) as u32);
+                }
+                if dx != 0 {
+                    mouse(MOUSEEVENTF_HWHEEL, i32::from(dx) as u32);
+                }
+            }
+            Input::Key { vk, down } => {
+                ensure!((8..=254).contains(&vk), "按键代码无效");
+                virtual_key(vk, down);
+                if down {
+                    self.keys.insert(vk);
+                } else {
+                    self.keys.remove(&vk);
+                }
+            }
+            Input::Text { text } => {
+                ensure!(text.len() <= 4096, "输入文本过长");
+                let inputs: Vec<_> = text
+                    .encode_utf16()
+                    .flat_map(|c| {
+                        [
+                            keyboard(0, c, KEYEVENTF_UNICODE),
+                            keyboard(0, c, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
+                        ]
+                    })
+                    .collect();
+                submit(&inputs);
+            }
+            Input::Release => self.release(),
+        }
+        Ok(())
+    }
+
+    fn release(&mut self) {
+        // 失焦或链路断开也要释放按下的组合键，避免远端一直保持 Ctrl 或拖动状态。
+        for vk in std::mem::take(&mut self.keys) {
+            virtual_key(vk, false);
+        }
+        for button in self.buttons.drain(..) {
+            mouse_button(button, false);
+        }
+    }
+}
+
+impl Drop for Inject {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn position(at: Point, size: Size) {
+    let x = u32::from(at.x) * (size.width - 1) / 65535;
+    let y = u32::from(at.y) * (size.height - 1) / 65535;
+    unsafe {
+        SetCursorPos(x as i32, y as i32);
+    }
+}
+
+fn submit(inputs: &[INPUT]) {
+    if !inputs.is_empty() {
+        unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                size_of::<INPUT>() as i32,
+            );
+        }
+    }
+}
+
+fn keyboard(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: scan,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    }
+}
+
+fn virtual_key(vk: u16, down: bool) {
+    let mut flags = if down { 0 } else { KEYEVENTF_KEYUP };
+    if matches!(
+        vk,
+        VK_INSERT
+            | VK_DELETE
+            | VK_HOME
+            | VK_END
+            | VK_PRIOR
+            | VK_NEXT
+            | VK_LEFT
+            | VK_RIGHT
+            | VK_UP
+            | VK_DOWN
+            | VK_RCONTROL
+            | VK_RMENU
+            | VK_LWIN
+            | VK_RWIN
+    ) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    submit(&[keyboard(vk, 0, flags)]);
+}
+
+fn mouse(flags: MOUSE_EVENT_FLAGS, data: u32) {
+    submit(&[INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dwFlags: flags,
+                mouseData: data,
+                ..Default::default()
+            },
+        },
+    }]);
+}
+
+fn mouse_button(button: Button, down: bool) {
+    let (flags, data) = match (button, down) {
+        (Button::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
+        (Button::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
+        (Button::Right, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
+        (Button::Right, false) => (MOUSEEVENTF_RIGHTUP, 0),
+        (Button::Middle, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
+        (Button::Middle, false) => (MOUSEEVENTF_MIDDLEUP, 0),
+        (Button::Back, true) => (MOUSEEVENTF_XDOWN, 1),
+        (Button::Back, false) => (MOUSEEVENTF_XUP, 1),
+        (Button::Forward, true) => (MOUSEEVENTF_XDOWN, 2),
+        (Button::Forward, false) => (MOUSEEVENTF_XUP, 2),
+    };
+    mouse(flags, data);
+}

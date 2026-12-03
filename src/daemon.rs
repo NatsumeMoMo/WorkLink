@@ -103,6 +103,9 @@ async fn serve(store: &Store, jobs: &Jobs, peer_id: &str, stream: &mut Stream) -
         None
     };
     match request {
+        Request::Screen { version } => {
+            crate::screen::forward(store, peer_id, version, stream).await?;
+        }
         Request::Automation {
             background,
             request,

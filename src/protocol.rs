@@ -15,6 +15,9 @@ pub enum Request {
         request: crate::automation::Wire,
     },
     Ping,
+    Screen {
+        version: u8,
+    },
     Ssh,
     JobSubmit {
         job: JobSpec,
