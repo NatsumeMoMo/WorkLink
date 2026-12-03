@@ -1,6 +1,7 @@
 mod broker;
 mod capture;
 mod codec;
+mod flow;
 mod host;
 pub mod viewer;
 
@@ -13,12 +14,14 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncWrite, BufReader},
     sync::Semaphore,
 };
 
 pub const VERSION: u8 = 1;
 const MAX_PASTE_BYTES: usize = 32 * 1024;
+const MIN_FRAME_BUDGET: u32 = 12 * 1024;
+const MAX_FRAME_BUDGET: u32 = 128 * 1024;
 const DESKTOP_SWITCHED: &str = "screen_desktop_switched";
 const BROKER_NEEDED: &str = "screen_logon_desktop";
 
@@ -95,7 +98,8 @@ async fn bridge(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
 ) -> Result<()> {
     // 命名管道不支持半关闭，任意方向结束就释放两端，确保助手还原按键和显示模式。
-    let (mut from_helper, mut to_helper) = tokio::io::split(pipe);
+    let (from_helper, mut to_helper) = tokio::io::split(pipe);
+    let mut from_helper = BufReader::with_capacity(32 * 1024, from_helper);
     let (mut from_peer, mut to_peer) = tokio::io::split(stream);
     let watch_permission = async {
         loop {
@@ -106,7 +110,7 @@ async fn bridge(
         Ok::<(), anyhow::Error>(())
     };
     tokio::select! {
-        result = tokio::io::copy(&mut from_helper, &mut to_peer) => { result?; }
+        result = tokio::io::copy_buf(&mut from_helper, &mut to_peer) => { result?; }
         result = tokio::io::copy(&mut from_peer, &mut to_helper) => { result?; }
         result = watch_permission => { result?; }
     }
@@ -125,6 +129,16 @@ pub struct Size {
 impl Size {
     fn area(self) -> usize {
         self.width as usize * self.height as usize
+    }
+
+    fn fit(self, width: u32, height: u32) -> Self {
+        let scale = (width as f64 / self.width as f64)
+            .min(height as f64 / self.height as f64)
+            .min(1.0);
+        Self {
+            width: (self.width as f64 * scale).round().max(1.0) as u32,
+            height: (self.height as f64 * scale).round().max(1.0) as u32,
+        }
     }
 }
 
@@ -150,13 +164,7 @@ impl Quality {
             Self::Balanced => (1280, 720),
             Self::Sharp => (1920, 1080),
         };
-        let scale = (width as f64 / desktop.width as f64)
-            .min(height as f64 / desktop.height as f64)
-            .min(1.0);
-        Size {
-            width: (desktop.width as f64 * scale).round().max(1.0) as u32,
-            height: (desktop.height as f64 * scale).round().max(1.0) as u32,
-        }
+        desktop.fit(width, height)
     }
 
     fn interval(self) -> std::time::Duration {
@@ -240,6 +248,7 @@ enum Input {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Command {
     Next,
+    Flow { window: u8, budget: u32 },
     Quality { quality: Quality },
     Resolution { size: Size },
     Input { epoch: u32, input: Input },

@@ -25,6 +25,10 @@ pub(super) struct Frame {
     pub bytes: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tiles: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_ms: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encode_ms: Option<f32>,
 }
 
 #[derive(Clone, Copy)]
@@ -63,6 +67,7 @@ pub(super) fn encode(
     pixels: &[u8],
     previous: Option<&[u8]>,
     quality: Quality,
+    budget: Option<u32>,
 ) -> Result<Option<(Frame, Vec<u8>)>> {
     let stride = size.width as usize;
     let mut tiles = Vec::new();
@@ -82,33 +87,52 @@ pub(super) fn encode(
         }
     }
 
-    // 大面积滚动时用灰度 JPEG 降低突发流量；零散变化保持无损，细字不必反复损失精度。
     let full = previous.is_none() || changes.len() * 3 >= pixels.len() * 2;
-    let (encoding, data) = if full {
-        tiles.clear();
-        let exact = miniz_oxide::deflate::compress_to_vec(pixels, 1);
-        if exact.len() <= 110_000 {
-            (Encoding::Deflate, exact)
-        } else {
-            let mut jpeg = Vec::new();
-            JpegEncoder::new_with_quality(&mut jpeg, quality.jpeg_quality()).encode(
-                pixels,
-                size.width,
-                size.height,
-                ColorType::L8.into(),
-            )?;
-            if jpeg.len() < exact.len() {
-                (Encoding::Jpeg, jpeg)
-            } else {
-                (Encoding::Deflate, exact)
-            }
-        }
+    let (mut encoding, mut data) = if full {
+        (
+            Encoding::Deflate,
+            miniz_oxide::deflate::compress_to_vec(pixels, 1),
+        )
     } else {
         (
             Encoding::Tiles,
             miniz_oxide::deflate::compress_to_vec(&changes, 1),
         )
     };
+    // 零散变化保留无损；大更新超过链路预算时才改用更小的灰度 JPEG。
+    let limit = budget.map(|value| value as usize);
+    if limit.map_or(full && data.len() > 110_000, |limit| data.len() > limit) {
+        let mut jpeg = Vec::new();
+        let preferred = quality.jpeg_quality();
+        let initial = limit.map_or(preferred, |limit| {
+            preferred.min((32 + limit.saturating_mul(400) / pixels.len()).clamp(32, 85) as u8)
+        });
+        let compress = |quality, buffer: &mut Vec<u8>| {
+            JpegEncoder::new_with_quality(buffer, quality).encode(
+                pixels,
+                size.width,
+                size.height,
+                ColorType::L8.into(),
+            )
+        };
+        compress(initial, &mut jpeg)?;
+        if let Some(limit) = limit
+            && jpeg.len() > limit * 5 / 4
+            && initial > 24
+        {
+            let lower = (usize::from(initial) * limit / jpeg.len())
+                .clamp(24, usize::from(initial - 1)) as u8;
+            jpeg.clear();
+            compress(lower, &mut jpeg)?;
+        }
+        if jpeg.len() < data.len() {
+            encoding = Encoding::Jpeg;
+            data = jpeg;
+        }
+    }
+    if encoding != Encoding::Tiles {
+        tiles.clear();
+    }
     ensure!(data.len() <= MAX_PAYLOAD, "远控帧过大");
     Ok(Some((
         Frame {
@@ -116,6 +140,8 @@ pub(super) fn encode(
             encoding,
             bytes: data.len(),
             tiles,
+            capture_ms: None,
+            encode_ms: None,
         },
         data,
     )))
@@ -228,19 +254,19 @@ mod tests {
             height: 93,
         };
         let initial = vec![80; size.area()];
-        let (key, wire) = encode(size, &initial, None, Quality::Balanced)
+        let (key, wire) = encode(size, &initial, None, Quality::Balanced, None)
             .unwrap()
             .unwrap();
         assert_eq!(key.decode(&wire).unwrap().patches[0].pixels, initial);
         assert!(
-            encode(size, &initial, Some(&initial), Quality::Balanced)
+            encode(size, &initial, Some(&initial), Quality::Balanced, None)
                 .unwrap()
                 .is_none()
         );
         let mut newest = initial.clone();
         newest[0] = 42;
         *newest.last_mut().unwrap() = 7;
-        let (header, wire) = encode(size, &newest, Some(&initial), Quality::Balanced)
+        let (header, wire) = encode(size, &newest, Some(&initial), Quality::Balanced, None)
             .unwrap()
             .unwrap();
         assert_eq!(header.tiles, [0, 5]);
@@ -265,6 +291,8 @@ mod tests {
             encoding: Encoding::Tiles,
             bytes: 1,
             tiles: vec![1],
+            capture_ms: None,
+            encode_ms: None,
         };
         assert!(header.validate().is_err());
         header.tiles[0] = 0;

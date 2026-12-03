@@ -1,7 +1,7 @@
 use super::MAX_PASTE_BYTES;
 use super::{
     Button, Command, DESKTOP_SWITCHED, DesktopSwitched, Display, Header, Input, Point, Quality,
-    Size, VERSION, codec::Decoded,
+    Size, VERSION, codec::Decoded, flow::FlowControl,
 };
 use crate::{
     client,
@@ -54,8 +54,10 @@ enum Event {
         backend: String,
         locked: bool,
         clipboard_text: bool,
+        frame_flow: bool,
     },
-    Frame(Decoded),
+    Frame(Decoded, Timing),
+    LinkLatency(f32),
     Display(Display),
     Cursor(Option<Point>),
     Notice {
@@ -64,6 +66,14 @@ enum Event {
     },
     Switching,
     Ended(String),
+}
+
+#[derive(Clone, Copy, Default)]
+struct Timing {
+    capture: Option<f32>,
+    encode: Option<f32>,
+    wire: f32,
+    decode: f32,
 }
 
 struct Connection {
@@ -105,6 +115,7 @@ async fn drive(
     let backend = hello["capture"].as_str().unwrap_or("").to_owned();
     let locked = hello["locked"].as_bool().unwrap_or(false);
     let clipboard_text = hello["clipboard_text"].as_bool().unwrap_or(false);
+    let frame_flow = hello["frame_flow"].as_bool().unwrap_or(false);
     event(
         events,
         ctx,
@@ -113,6 +124,7 @@ async fn drive(
             backend,
             locked,
             clipboard_text,
+            frame_flow,
         },
     )
     .await?;
@@ -123,8 +135,23 @@ async fn drive(
                 Header::Frame { frame } => {
                     frame.validate()?;
                     let mut bytes = vec![0; frame.bytes];
+                    let started = Instant::now();
                     reader.read_exact(&mut bytes).await?;
-                    Event::Frame(tokio::task::spawn_blocking(move || frame.decode(&bytes)).await??)
+                    let wire = started.elapsed().as_secs_f32() * 1000.0;
+                    let (decoded, timing) = tokio::task::spawn_blocking(move || {
+                        let started = Instant::now();
+                        let mut timing = Timing {
+                            capture: frame.capture_ms,
+                            encode: frame.encode_ms,
+                            wire,
+                            decode: 0.0,
+                        };
+                        let decoded = frame.decode(&bytes)?;
+                        timing.decode = started.elapsed().as_secs_f32() * 1000.0;
+                        Ok::<_, anyhow::Error>((decoded, timing))
+                    })
+                    .await??;
+                    Event::Frame(decoded, timing)
                 }
                 Header::Display { display } => Event::Display(display),
                 Header::Cursor { at } => Event::Cursor(at),
@@ -133,6 +160,26 @@ async fn drive(
                 Header::Closed { reason } => bail!("{reason}"),
             };
             event(events, ctx, incoming).await?;
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), anyhow::Error>(())
+    };
+    let latency_probe = async {
+        loop {
+            // 独立小请求经过同一条加密链路，可以区分网络等待和画面处理时间。
+            let started = Instant::now();
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                client::remote(store, device, Request::Ping),
+            )
+            .await;
+            let latency = if matches!(result, Ok(Ok(_))) {
+                started.elapsed().as_secs_f32() * 1000.0
+            } else {
+                2000.0
+            };
+            event(events, ctx, Event::LinkLatency(latency)).await?;
+            tokio::time::sleep(Duration::from_secs(3)).await;
         }
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
@@ -162,7 +209,8 @@ async fn drive(
             } else {
                 result
             }
-        }
+        },
+        result = latency_probe => result,
     };
     result.map_err(|error| {
         if error.downcast_ref::<std::io::Error>().is_some_and(|cause| {
@@ -206,6 +254,9 @@ struct Viewer {
     rate_frames: u32,
     rate_bytes: usize,
     stats: String,
+    flow: Option<FlowControl>,
+    timing: Timing,
+    link_ms: Option<f32>,
 }
 
 impl Viewer {
@@ -235,6 +286,9 @@ impl Viewer {
             rate_frames: 0,
             rate_bytes: 0,
             stats: String::new(),
+            flow: None,
+            timing: Timing::default(),
+            link_ms: None,
         };
         viewer.connect(ctx);
         Ok(viewer)
@@ -252,6 +306,9 @@ impl Viewer {
         self.locked = false;
         self.clipboard_text = false;
         self.stats.clear();
+        self.flow = None;
+        self.timing = Timing::default();
+        self.link_ms = None;
         self.rate_at = Instant::now();
         self.rate_frames = 0;
         self.rate_bytes = 0;
@@ -326,7 +383,6 @@ impl Viewer {
         self.size = Some(decoded.size);
         self.rate_frames += 1;
         self.rate_bytes += decoded.bytes;
-        self.send(Command::Next);
         Ok(())
     }
 
@@ -342,6 +398,7 @@ impl Viewer {
                     backend,
                     locked,
                     clipboard_text,
+                    frame_flow,
                 } => {
                     self.display = Some(display);
                     self.backend = backend;
@@ -350,15 +407,31 @@ impl Viewer {
                     self.send(Command::Quality {
                         quality: self.quality,
                     });
-                    self.send(Command::Next);
+                    self.flow = frame_flow.then(FlowControl::default);
+                    self.send(
+                        self.flow
+                            .as_ref()
+                            .map_or(Command::Next, FlowControl::command),
+                    );
                 }
-                Event::Frame(decoded) => {
+                Event::Frame(decoded, timing) => {
+                    let bytes = decoded.bytes;
                     if let Err(error) = self.frame(decoded, ctx) {
                         self.end(format!("{error:#}"));
                     } else {
                         self.retries = 0;
+                        self.timing = timing;
+                        if let Some(command) = self
+                            .flow
+                            .as_mut()
+                            .and_then(|flow| flow.observe(bytes, timing.wire, self.link_ms))
+                        {
+                            self.send(command);
+                        }
+                        self.send(Command::Next);
                     }
                 }
+                Event::LinkLatency(ms) => self.link_ms = Some(ms),
                 Event::Display(display) => {
                     self.display = Some(display);
                     self.texture = None;
@@ -384,9 +457,9 @@ impl Viewer {
             }
         }
         let elapsed = self.rate_at.elapsed().as_secs_f64();
-        if elapsed >= 1.0 {
+        if elapsed >= 2.0 {
             self.stats = format!(
-                "{:.0} fps   {:.0} KB/s",
+                "{:.0} fps   {:.0} KiB/s",
                 f64::from(self.rate_frames) / elapsed,
                 self.rate_bytes as f64 / 1024.0 / elapsed
             );
@@ -461,7 +534,7 @@ impl Viewer {
                             }
                         })
                         .response
-                        .on_hover_text("调整传回来的灰度画面大小");
+                        .on_hover_text("设置传输画质上限，链路拥塞时自动减小画面和流量");
                     egui::ComboBox::from_id_salt("screen-ime")
                         .selected_text(if self.remote_ime {
                             "输入法 · 远端"
@@ -539,6 +612,16 @@ impl Viewer {
                         if !self.backend.is_empty() {
                             ui.label(RichText::new(&self.backend).color(TEXT_DIM).small());
                         }
+                    }
+                    if self.display.is_some() && let Some(ms) = self.link_ms {
+                        let limited = self.flow.as_ref().is_some_and(FlowControl::limited);
+                        let label = if ms >= 2000.0 { "链路 ≥2 s".into() } else { format!("链路 {ms:.0} ms") };
+                        let timing = self.timing;
+                        ui.label(RichText::new(if limited { format!("{label} · 省带宽") } else { label })
+                            .color(if ms >= 180.0 { Color32::LIGHT_YELLOW } else { TEXT_DIM }).small())
+                            .on_hover_text(format!("加密链路往返\n最近帧采集 {} ms · 编码 {} ms · 接收 {:.0} ms · 解码 {:.0} ms",
+                                timing.capture.map_or("—".into(), |ms| format!("{ms:.0}")),
+                                timing.encode.map_or("—".into(), |ms| format!("{ms:.0}")), timing.wire, timing.decode));
                     }
                     if !self.notice.is_empty() {
                         ui.label(

@@ -98,9 +98,22 @@ impl Reply {
 }
 
 pub async fn write_json<W: AsyncWrite + Unpin, T: Serialize>(io: &mut W, value: &T) -> Result<()> {
-    let bytes = serde_json::to_vec(value)?;
-    ensure!(bytes.len() <= MAX_HEADER, "消息头超过限制");
-    io.write_u32(bytes.len() as u32).await?;
+    write_packet(io, value, &[]).await
+}
+
+pub async fn write_packet<W: AsyncWrite + Unpin, T: Serialize>(
+    io: &mut W,
+    value: &T,
+    payload: &[u8],
+) -> Result<()> {
+    // 合并长度、消息头和负载，减少短写造成的管道唤醒和小包。
+    let mut bytes = Vec::with_capacity(128 + payload.len());
+    bytes.extend_from_slice(&[0; 4]);
+    serde_json::to_writer(&mut bytes, value)?;
+    let length = bytes.len() - 4;
+    ensure!(length <= MAX_HEADER, "消息头超过限制");
+    bytes[..4].copy_from_slice(&(length as u32).to_be_bytes());
+    bytes.extend_from_slice(payload);
     io.write_all(&bytes).await?;
     io.flush().await?;
     Ok(())

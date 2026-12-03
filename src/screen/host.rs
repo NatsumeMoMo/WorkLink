@@ -1,5 +1,6 @@
 use super::{
-    Button, Command, DesktopSwitched, Header, Input, MAX_PASTE_BYTES, Point, Quality, Size,
+    Button, Command, DesktopSwitched, Header, Input, MAX_FRAME_BUDGET, MAX_PASTE_BYTES,
+    MIN_FRAME_BUDGET, Point, Quality, Size,
     capture::{self, Capture, DesktopBinding, Monitor},
     codec,
 };
@@ -15,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite},
     net::windows::named_pipe::NamedPipeServer,
     sync::{Semaphore, mpsc, oneshot},
 };
@@ -40,6 +41,12 @@ struct Encoded {
 struct PendingEncode {
     generation: u32,
     result: sync::Receiver<Result<Option<Encoded>>>,
+}
+
+struct FrameWindow {
+    limit: u8,
+    pending: u8,
+    budget: u32,
 }
 
 impl From<Header> for Packet {
@@ -87,7 +94,7 @@ pub(super) async fn run(
         match worker {
             Ok(mut worker) => {
                 let hello = worker.monitor.describe(worker.epoch).map(|display| {
-                    serde_json::json!({"display": display, "capture": worker.capture.name(), "locked": worker.desktop.locked(), "clipboard_text": !worker.desktop.locked()})
+                    serde_json::json!({"display": display, "capture": worker.capture.name(), "locked": worker.desktop.locked(), "clipboard_text": !worker.desktop.locked(), "frame_flow": true})
                 });
                 let reply = hello.map(Reply::ok).unwrap_or_else(Reply::error);
                 let ok = reply.ok;
@@ -129,10 +136,7 @@ pub(super) async fn run(
     };
     let write = async {
         while let Some(packet) = outgoing.recv().await {
-            protocol::write_json(&mut writer, &packet.header).await?;
-            if !packet.data.is_empty() {
-                writer.write_all(&packet.data).await?;
-            }
+            protocol::write_packet(&mut writer, &packet.header, &packet.data).await?;
         }
         Ok::<(), anyhow::Error>(())
     };
@@ -162,6 +166,7 @@ struct Worker {
     generation: u32,
     cursor: Option<Point>,
     credit: bool,
+    window: Option<FrameWindow>,
     commands: sync::Receiver<Command>,
     outgoing: mpsc::Sender<Packet>,
     next_frame: Instant,
@@ -219,6 +224,7 @@ impl Worker {
             generation: 0,
             cursor: None,
             credit: false,
+            window: None,
             commands,
             outgoing,
             next_frame: now,
@@ -238,11 +244,14 @@ impl Worker {
     }
 
     fn restart_capture(&mut self, source: Size) -> Result<()> {
+        let reuse_capture = source == self.source && self.capture.name() == "DXGI";
         self.source = source;
-        self.target = self.quality.dimensions(source);
-        // 先销毁旧的 duplication，避免同一输出上的资源限制阻止重新捕获。
-        self.capture = Capture::compatible(self.target)?;
-        self.capture = Capture::open(&self.monitor, self.target)?;
+        self.target = self.stream_size(source);
+        // 调整画质只改变缩放后的尺寸，复用 DXGI 设备避免重新捕获时卡顿。
+        if !reuse_capture {
+            self.capture = Capture::compatible(self.target)?;
+            self.capture = Capture::open(&self.monitor, self.target)?;
+        }
         let now = Instant::now();
         self.previous = None;
         self.generation = self.generation.wrapping_add(1);
@@ -250,6 +259,22 @@ impl Worker {
         self.next_frame = now;
         self.last_change = now;
         Ok(())
+    }
+
+    fn stream_size(&self, source: Size) -> Size {
+        let target = self.quality.dimensions(source);
+        match self.window.as_ref().map(|flow| flow.budget) {
+            Some(budget) if budget < 16 * 1024 => target.fit(640, 360),
+            Some(budget) if budget < 25 * 1024 => target.fit(768, 432),
+            Some(budget) if budget < 45 * 1024 => target.fit(960, 540),
+            _ => target,
+        }
+    }
+
+    fn can_send_frame(&self) -> bool {
+        self.window
+            .as_ref()
+            .map_or(self.credit, |flow| flow.pending < flow.limit)
     }
 
     fn display_changed(&mut self, size: Size) -> Result<()> {
@@ -265,7 +290,24 @@ impl Worker {
     fn command(&mut self, command: Command) -> Result<()> {
         match command {
             Command::Next => {
-                self.credit = true;
+                if let Some(flow) = &mut self.window {
+                    flow.pending = flow.pending.saturating_sub(1);
+                } else {
+                    self.credit = true;
+                }
+            }
+            Command::Flow { window, budget } => {
+                let pending = self.window.as_ref().map_or(0, |flow| flow.pending);
+                self.window = Some(FrameWindow {
+                    limit: window.clamp(1, 2),
+                    pending,
+                    budget: budget.clamp(MIN_FRAME_BUDGET, MAX_FRAME_BUDGET),
+                });
+                // 预算降低时只缩小传输图像，桌面坐标和窗口布局保持稳定。
+                if self.stream_size(self.source) != self.target {
+                    self.desktop.check()?;
+                    self.restart_capture(self.source)?;
+                }
             }
             Command::Quality { quality } if self.quality != quality => {
                 self.desktop.check()?;
@@ -332,13 +374,14 @@ impl Worker {
 
     fn capture_frame(&mut self) -> Result<()> {
         self.desktop.check()?;
+        let started = Instant::now();
         let mut result = self
             .capture
             .frame(self.source, self.target, self.previous.is_none());
         let first_frame_stalled = matches!(&result, Ok(None))
             && self.previous.is_none()
-            && self.capture_since.elapsed() >= Duration::from_secs(1);
-        if self.capture.name() == "DXGI" && (result.is_err() || first_frame_stalled) {
+            && self.capture_since.elapsed() >= Duration::from_millis(300);
+        if self.capture.name() == "DXGI" && result.is_err() {
             self.desktop.check()?;
             self.capture = Capture::compatible(self.target)?;
             self.send(Header::Notice {
@@ -346,6 +389,10 @@ impl Worker {
                 error: false,
             })?;
             result = self.capture.frame(self.source, self.target, true);
+        } else if self.capture.name() == "DXGI" && first_frame_stalled {
+            // 静止桌面可能没有新 DXGI 帧，用一次兼容截图初始化画面，后续仍等 DXGI 更新。
+            self.desktop.check()?;
+            result = Capture::compatible(self.target)?.frame(self.source, self.target, true);
         }
         let pixels = match result {
             Ok(Some(pixels)) => pixels,
@@ -364,22 +411,30 @@ impl Worker {
         let baseline = self.previous.clone();
         let size = self.target;
         let quality = self.quality;
+        let budget = self.window.as_ref().map(|flow| flow.budget);
+        let capture_ms = started.elapsed().as_secs_f32() * 1000.0;
         let (send, result) = sync::sync_channel(1);
         // 大帧压缩时保持采集线程可处理键鼠；始终只允许一帧进入编码。
         tokio::task::spawn_blocking(move || {
+            let started = Instant::now();
             let encoded = codec::encode(
                 size,
                 &pixels,
                 baseline.as_deref().map(Vec::as_slice),
                 quality,
+                budget,
             )
             .map(|result| {
-                result.map(|(frame, data)| Encoded {
-                    packet: Packet {
-                        header: Header::Frame { frame },
-                        data,
-                    },
-                    pixels,
+                result.map(|(mut frame, data)| {
+                    frame.capture_ms = Some(capture_ms);
+                    frame.encode_ms = Some(started.elapsed().as_secs_f32() * 1000.0);
+                    Encoded {
+                        packet: Packet {
+                            header: Header::Frame { frame },
+                            data,
+                        },
+                        pixels,
+                    }
                 })
             });
             let _ = send.send(encoded);
@@ -403,6 +458,7 @@ impl Worker {
         let generation = pending.generation;
         self.encoding = None;
         if generation == self.generation
+            && self.can_send_frame()
             && let Some(encoded) = result?
         {
             // 只以已经发出的画面为基准，带宽不足时跳过采样也不会遗漏更新。
@@ -413,6 +469,9 @@ impl Worker {
             self.previous = Some(encoded.pixels);
             self.last_change = Instant::now();
             self.credit = false;
+            if let Some(flow) = &mut self.window {
+                flow.pending += 1;
+            }
         }
         Ok(())
     }
@@ -442,7 +501,7 @@ impl Worker {
                 }
                 next_cursor = now + Duration::from_millis(40);
             }
-            if self.credit && self.encoding.is_none() && now >= self.next_frame {
+            if self.can_send_frame() && self.encoding.is_none() && now >= self.next_frame {
                 self.capture_frame()?;
                 let interval = if self.last_change.elapsed() < Duration::from_millis(500) {
                     self.quality.interval()
@@ -453,7 +512,7 @@ impl Worker {
             }
             let deadline = if self.encoding.is_some() {
                 next_cursor.min(now + Duration::from_millis(4))
-            } else if self.credit {
+            } else if self.can_send_frame() {
                 next_cursor.min(self.next_frame)
             } else {
                 next_cursor
