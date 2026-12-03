@@ -1,3 +1,4 @@
+mod broker;
 mod capture;
 mod codec;
 mod host;
@@ -6,13 +7,30 @@ pub mod viewer;
 use crate::{
     automation::session,
     config::{Store, find_peer},
-    protocol,
+    platform, protocol,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncWrite};
+use std::time::Duration;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::Semaphore,
+};
 
 pub const VERSION: u8 = 1;
+const DESKTOP_SWITCHED: &str = "screen_desktop_switched";
+const BROKER_NEEDED: &str = "screen_logon_desktop";
+
+#[derive(Debug)]
+struct DesktopSwitched;
+
+impl std::fmt::Display for DesktopSwitched {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(DESKTOP_SWITCHED)
+    }
+}
+
+impl std::error::Error for DesktopSwitched {}
 
 pub fn permitted(store: &Store, peer: &str) -> Result<()> {
     let cfg = store.read()?;
@@ -31,6 +49,11 @@ pub async fn forward(
 ) -> Result<()> {
     ensure!(version == VERSION, "远控协议版本不兼容，请更新 WorkLink");
     permitted(store, peer)?;
+    static SESSION: Semaphore = Semaphore::const_new(1);
+    let _permit = SESSION.try_acquire().context("目标机已有远控会话")?;
+    let owner = store.read()?.owner_sid;
+    let session_id =
+        platform::active_owner_session(&owner)?.context("目标机没有活动的 Windows 用户会话")?;
     let mut pipe = session::connect_helper(store, false).await?;
     protocol::write_json(
         &mut pipe,
@@ -39,16 +62,57 @@ pub async fn forward(
         },
     )
     .await?;
+    let hello = tokio::time::timeout(
+        Duration::from_secs(16),
+        protocol::read_json::<_, protocol::Reply>(&mut pipe),
+    )
+    .await??;
+    // 锁屏背景仍由普通用户助手操作，只有 Winlogon 登录桌面需要服务助手。
+    if hello.error.as_deref() == Some(BROKER_NEEDED) {
+        drop(pipe);
+        if !platform::session_locked(session_id)? {
+            return Err(DesktopSwitched.into());
+        }
+        let (mut pipe, worker) = broker::start(session_id).await?;
+        let result = bridge(store, peer, &mut pipe, stream).await;
+        drop(pipe);
+        worker.finish().await;
+        result
+    } else {
+        protocol::write_json(stream, &hello).await?;
+        if hello.ok {
+            bridge(store, peer, &mut pipe, stream).await?;
+        }
+        Ok(())
+    }
+}
+
+async fn bridge(
+    store: &Store,
+    peer: &str,
+    pipe: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+) -> Result<()> {
     // 命名管道不支持半关闭，任意方向结束就释放两端，确保助手还原按键和显示模式。
     let (mut from_helper, mut to_helper) = tokio::io::split(pipe);
     let (mut from_peer, mut to_peer) = tokio::io::split(stream);
+    let watch_permission = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            permitted(store, peer)?;
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), anyhow::Error>(())
+    };
     tokio::select! {
         result = tokio::io::copy(&mut from_helper, &mut to_peer) => { result?; }
         result = tokio::io::copy(&mut from_peer, &mut to_helper) => { result?; }
+        result = watch_permission => { result?; }
     }
     Ok(())
 }
 
+pub use broker::run as run_worker;
 pub use host::serve;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,5 +248,6 @@ enum Header {
     Display { display: Display },
     Cursor { at: Option<Point> },
     Notice { message: String, error: bool },
+    DesktopSwitched,
     Closed { reason: String },
 }

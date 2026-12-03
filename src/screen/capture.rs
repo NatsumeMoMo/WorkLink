@@ -1,4 +1,5 @@
-use super::{Display, Point, Size};
+use super::{BROKER_NEEDED, DesktopSwitched, Display, Point, Size};
+use crate::platform::{self, Handle, wincheck};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     ffi::c_void,
@@ -15,7 +16,7 @@ use windows::{
 };
 use windows_sys::Win32::{
     Graphics::Gdi::*,
-    System::{RemoteDesktop::*, StationsAndDesktops::*},
+    System::{StationsAndDesktops::*, Threading::*},
     UI::{HiDpi::*, WindowsAndMessaging::*},
 };
 
@@ -37,45 +38,143 @@ impl Drop for DpiGuard {
     }
 }
 
-pub(super) fn unlocked() -> bool {
-    unsafe {
-        // Windows 的锁屏界面可能仍在 Default 桌面上，需同时查询登录会话状态。
-        let mut buffer = null_mut();
-        let mut bytes = 0;
-        if WTSQuerySessionInformationW(
-            WTS_CURRENT_SERVER_HANDLE,
-            WTS_CURRENT_SESSION,
-            WTSSessionInfoEx,
-            &mut buffer,
-            &mut bytes,
-        ) == 0
-        {
-            return false;
+struct InputDesktop(HDESK);
+
+impl InputDesktop {
+    fn open(access: u32) -> Result<Self> {
+        let handle = unsafe { OpenInputDesktop(0, 0, access) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error()).context("当前 Windows 桌面不可访问");
         }
-        let session_unlocked = !buffer.is_null() && bytes as usize >= size_of::<WTSINFOEXW>() && {
-            let info = &*buffer.cast::<WTSINFOEXW>();
-            // WTS_SESSIONSTATE_UNLOCK 的值为 1。
-            info.Level == 1 && info.Data.WTSInfoExLevel1.SessionFlags == 1
-        };
-        WTSFreeMemory(buffer.cast());
-        if !session_unlocked {
-            return false;
-        }
-        let desktop = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
-        if desktop.is_null() {
-            return false;
-        }
-        let mut name = [0u16; 64];
-        let mut needed = 0;
-        let ok = GetUserObjectInformationW(
+        Ok(Self(handle))
+    }
+
+    fn name(&self) -> Result<String> {
+        desktop_name(self.0)
+    }
+}
+
+fn desktop_name(desktop: HDESK) -> Result<String> {
+    let mut name = [0u16; 64];
+    let mut needed = 0;
+    wincheck(unsafe {
+        GetUserObjectInformationW(
             desktop,
             UOI_NAME,
             name.as_mut_ptr().cast(),
             size_of::<[u16; 64]>() as u32,
             &mut needed,
+        )
+    })?;
+    Ok(wide_text(&name))
+}
+
+impl Drop for InputDesktop {
+    fn drop(&mut self) {
+        unsafe { CloseDesktop(self.0) };
+    }
+}
+
+pub(super) struct DesktopBinding {
+    name: String,
+    locked: bool,
+}
+
+impl DesktopBinding {
+    pub fn open(secure: bool) -> Result<Self> {
+        let locked = platform::session_locked(u32::MAX)?;
+        let name = if secure { "Winlogon" } else { "Default" };
+        let current = Self::desktop(locked).and_then(|desktop| desktop.name());
+        if secure
+            && (!locked
+                || current
+                    .as_ref()
+                    .is_ok_and(|active| !active.eq_ignore_ascii_case(name)))
+        {
+            return Err(DesktopSwitched.into());
+        }
+        if !secure
+            && locked
+            && (!current
+                .as_ref()
+                .is_ok_and(|active| active.eq_ignore_ascii_case(name))
+                || !lock_ui_has_focus())
+        {
+            anyhow::bail!(BROKER_NEEDED);
+        }
+        ensure!(
+            current?.eq_ignore_ascii_case(name),
+            "当前 Windows 安全桌面暂不可访问"
         );
-        CloseDesktop(desktop);
-        ok != 0 && wide_text(&name).eq_ignore_ascii_case("Default")
+        // Windows 登录组件切换桌面时，助手的输入仍须来自进程启动时所在的桌面。
+        let own = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+        ensure!(
+            !own.is_null() && desktop_name(own)?.eq_ignore_ascii_case(name),
+            "远控助手不在目标输入桌面"
+        );
+        Ok(Self {
+            name: name.to_owned(),
+            locked,
+        })
+    }
+
+    fn desktop(locked: bool) -> Result<InputDesktop> {
+        if platform::session_locked(u32::MAX)? != locked {
+            return Err(DesktopSwitched.into());
+        }
+        InputDesktop::open(DESKTOP_READOBJECTS).or_else(|error| {
+            if platform::session_locked(u32::MAX)? != locked {
+                return Err(DesktopSwitched.into());
+            }
+            Err(error)
+        })
+    }
+
+    pub fn check(&self) -> Result<()> {
+        let current = match Self::desktop(self.locked) {
+            Err(error) if self.locked && error.downcast_ref::<std::io::Error>().is_some() => {
+                return Err(DesktopSwitched.into());
+            }
+            result => result?,
+        };
+        if !current.name()?.eq_ignore_ascii_case(&self.name) {
+            return Err(DesktopSwitched.into());
+        }
+        Ok(())
+    }
+
+    pub fn can_input(&self) -> bool {
+        !self.locked || self.name.eq_ignore_ascii_case("Winlogon") || lock_ui_has_focus()
+    }
+
+    pub fn locked(&self) -> bool {
+        self.locked
+    }
+}
+
+// 锁屏仍在 Default 时，避免把用户以为要输入给验证界面的内容发给其他窗口。
+fn lock_ui_has_focus() -> bool {
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if foreground.is_null() {
+            // 待唤醒的锁屏可能没有焦点，允许用户点击唤起 Windows 登录框。
+            return true;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(foreground, &mut pid);
+        let process = Handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid));
+        if process.0.is_null() {
+            return false;
+        }
+        let mut path = [0u16; 512];
+        let mut n = path.len() as u32;
+        QueryFullProcessImageNameW(process.0, 0, path.as_mut_ptr(), &mut n) != 0
+            && std::env::var("SystemRoot").is_ok_and(|root| {
+                let path = wide_text(&path);
+                path.eq_ignore_ascii_case(&format!(
+                    "{root}\\SystemApps\\Microsoft.LockApp_cw5n1h2txyewy\\LockApp.exe"
+                )) || path.eq_ignore_ascii_case(&format!("{root}\\System32\\LogonUI.exe"))
+            })
     }
 }
 

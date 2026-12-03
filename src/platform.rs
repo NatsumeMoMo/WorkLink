@@ -109,6 +109,33 @@ pub fn active_owner_session(owner: &str) -> Result<Option<u32>> {
     }
 }
 
+pub fn session_locked(session: u32) -> Result<bool> {
+    unsafe {
+        let mut buffer = null_mut();
+        let mut bytes = 0;
+        wincheck(WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            session,
+            WTSSessionInfoEx,
+            &mut buffer,
+            &mut bytes,
+        ))?;
+        let flags = (!buffer.is_null() && bytes as usize >= size_of::<WTSINFOEXW>())
+            .then(|| &*buffer.cast::<WTSINFOEXW>())
+            .filter(|info| info.Level == 1)
+            .map(|info| info.Data.WTSInfoExLevel1);
+        WTSFreeMemory(buffer.cast());
+        match flags {
+            Some(info) if info.SessionState == WTSActive => match info.SessionFlags {
+                0 => Ok(true),
+                1 => Ok(false),
+                _ => bail!("无法确定 Windows 登录会话是否已锁定"),
+            },
+            _ => bail!("Windows 登录会话已不再活动"),
+        }
+    }
+}
+
 pub fn launch_session_helper(
     store: &crate::config::Store,
     owner: &str,
@@ -311,8 +338,16 @@ pub struct PipeSecurity {
 }
 impl PipeSecurity {
     pub fn new(owner: &str) -> Result<Self> {
+        Self::from_sddl(&format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{owner})"))
+    }
+
+    pub fn system_only() -> Result<Self> {
+        Self::from_sddl("D:P(A;;GA;;;SY)")
+    }
+
+    fn from_sddl(sddl: &str) -> Result<Self> {
         unsafe {
-            let sddl = wide(format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{owner})"));
+            let sddl = wide(sddl);
             let mut descriptor = null_mut();
             wincheck(ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 sddl.as_ptr(),

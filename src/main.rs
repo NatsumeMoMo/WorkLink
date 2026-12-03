@@ -163,6 +163,11 @@ enum Commands {
         #[arg(long)]
         background: bool,
     },
+    #[command(hide = true)]
+    ScreenWorker {
+        pipe: String,
+        parent: u32,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
@@ -542,6 +547,7 @@ async fn async_run(store: Store, command: Commands, json: bool) -> Result<i32> {
         Commands::Tool(args) => return automation::cli::tool(&store, args).await,
         Commands::Mcp => automation::mcp::run(&store).await?,
         Commands::Session { background } => automation::session::run(store, background).await?,
+        Commands::ScreenWorker { pipe, parent } => screen::run_worker(pipe, parent).await?,
         Commands::Daemon => {
             let _logging = logging(&store)?;
             let stop = CancellationToken::new();

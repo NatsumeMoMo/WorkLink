@@ -1,5 +1,6 @@
 use super::{
-    Button, Command, Display, Header, Input, Point, Quality, Size, VERSION, codec::Decoded,
+    Button, Command, DESKTOP_SWITCHED, DesktopSwitched, Display, Header, Input, Point, Quality,
+    Size, VERSION, codec::Decoded,
 };
 use crate::{
     client,
@@ -10,6 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use eframe::egui::{self, Color32, Key, Modifiers, Pos2, Rect, RichText, Stroke, Vec2};
 use std::{
     collections::BTreeSet,
+    io::ErrorKind,
     time::{Duration, Instant},
 };
 use tokio::{io::AsyncReadExt, sync::mpsc};
@@ -46,11 +48,19 @@ pub fn run(store: Store, device: String) -> Result<()> {
 }
 
 enum Event {
-    Connected { display: Display, backend: String },
+    Connected {
+        display: Display,
+        backend: String,
+        locked: bool,
+    },
     Frame(Decoded),
     Display(Display),
     Cursor(Option<Point>),
-    Notice { message: String, error: bool },
+    Notice {
+        message: String,
+        error: bool,
+    },
+    Switching,
     Ended(String),
 }
 
@@ -79,15 +89,29 @@ async fn drive(
     events: &mpsc::Sender<Event>,
     mut commands: mpsc::Receiver<Command>,
 ) -> Result<()> {
-    let (socket, hello) = tokio::time::timeout(
+    let result = tokio::time::timeout(
         Duration::from_secs(22),
         client::open(store, device, Request::Screen { version: VERSION }),
     )
     .await
-    .context("远控连接超时")??;
+    .context("远控连接超时")?;
+    let (socket, hello) = match result {
+        Err(error) if error.to_string() == DESKTOP_SWITCHED => return Err(DesktopSwitched.into()),
+        result => result?,
+    };
     let display: Display = serde_json::from_value(hello["display"].clone())?;
     let backend = hello["capture"].as_str().unwrap_or("").to_owned();
-    event(events, ctx, Event::Connected { display, backend }).await?;
+    let locked = hello["locked"].as_bool().unwrap_or(false);
+    event(
+        events,
+        ctx,
+        Event::Connected {
+            display,
+            backend,
+            locked,
+        },
+    )
+    .await?;
     let (mut reader, mut writer) = tokio::io::split(socket);
     let read = async {
         loop {
@@ -101,6 +125,7 @@ async fn drive(
                 Header::Display { display } => Event::Display(display),
                 Header::Cursor { at } => Event::Cursor(at),
                 Header::Notice { message, error } => Event::Notice { message, error },
+                Header::DesktopSwitched => return Err(DesktopSwitched.into()),
                 Header::Closed { reason } => bail!("{reason}"),
             };
             event(events, ctx, incoming).await?;
@@ -114,10 +139,34 @@ async fn drive(
         }
         Ok::<(), anyhow::Error>(())
     };
-    tokio::select! {
-        result = read => result.context("远控连接已结束"),
-        result = write => result,
-    }
+    tokio::pin!(read);
+    let result = tokio::select! {
+        biased;
+        result = &mut read => result,
+        result = write => {
+            if result.is_err() {
+                // 桌面切换时写端可能先收到断开，给读端时间取到切换通知。
+                tokio::time::timeout(Duration::from_millis(450), &mut read).await.unwrap_or(result)
+            } else {
+                result
+            }
+        }
+    };
+    result.map_err(|error| {
+        if error.downcast_ref::<std::io::Error>().is_some_and(|cause| {
+            matches!(
+                cause.kind(),
+                ErrorKind::BrokenPipe
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::UnexpectedEof
+            ) || matches!(cause.raw_os_error(), Some(109 | 232 | 233))
+        }) {
+            DesktopSwitched.into()
+        } else {
+            error
+        }
+    })
 }
 
 struct Viewer {
@@ -134,6 +183,9 @@ struct Viewer {
     notice: String,
     notice_error: bool,
     backend: String,
+    locked: bool,
+    retry_at: Option<Instant>,
+    retries: u8,
     fullscreen: bool,
     input: InputState,
     rate_at: Instant,
@@ -158,6 +210,9 @@ impl Viewer {
             notice: String::new(),
             notice_error: false,
             backend: String::new(),
+            locked: false,
+            retry_at: None,
+            retries: 0,
             fullscreen: false,
             input: InputState::default(),
             rate_at: Instant::now(),
@@ -170,6 +225,7 @@ impl Viewer {
     }
 
     fn connect(&mut self, ctx: &egui::Context) {
+        self.retry_at = None;
         self.display = None;
         self.size = None;
         self.texture = None;
@@ -177,6 +233,7 @@ impl Viewer {
         self.input = InputState::default();
         self.notice.clear();
         self.backend.clear();
+        self.locked = false;
         self.stats.clear();
         self.rate_at = Instant::now();
         self.rate_frames = 0;
@@ -192,8 +249,12 @@ impl Viewer {
             tokio::select! {
                 _ = worker_cancel.cancelled() => {}
                 result = drive(&store, &device, &ctx, &tx, rx) => {
-                    let message = result.err().map(|e| format!("{e:#}")).unwrap_or_else(|| "远控会话已结束".into());
-                    let _ = event(&tx, &ctx, Event::Ended(message)).await;
+                    let change = match result {
+                        Err(error) if error.is::<DesktopSwitched>() => Event::Switching,
+                        Err(error) => Event::Ended(format!("{error:#}")),
+                        Ok(()) => Event::Ended("远控会话已结束".into()),
+                    };
+                    let _ = event(&tx, &ctx, change).await;
                 }
             }
         });
@@ -210,6 +271,8 @@ impl Viewer {
         self.texture = None;
         self.size = None;
         self.input = InputState::default();
+        self.retry_at = None;
+        self.retries = 0;
         self.notice = reason;
         self.notice_error = true;
     }
@@ -256,9 +319,14 @@ impl Viewer {
             .and_then(|c| c.events.try_recv().ok())
         {
             match incoming {
-                Event::Connected { display, backend } => {
+                Event::Connected {
+                    display,
+                    backend,
+                    locked,
+                } => {
                     self.display = Some(display);
                     self.backend = backend;
+                    self.locked = locked;
                     self.send(Command::Quality {
                         quality: self.quality,
                     });
@@ -267,6 +335,8 @@ impl Viewer {
                 Event::Frame(decoded) => {
                     if let Err(error) = self.frame(decoded, ctx) {
                         self.end(format!("{error:#}"));
+                    } else {
+                        self.retries = 0;
                     }
                 }
                 Event::Display(display) => {
@@ -282,6 +352,14 @@ impl Viewer {
                     self.notice = message;
                     self.notice_error = error;
                 }
+                Event::Switching => self.switch_desktop(ctx),
+                Event::Ended(reason)
+                    if self.retries > 0
+                        && (reason.contains("目标机已有远控会话")
+                            || reason.contains("设备离线")) =>
+                {
+                    self.switch_desktop(ctx)
+                }
                 Event::Ended(reason) => self.end(reason),
             }
         }
@@ -296,6 +374,27 @@ impl Viewer {
             self.rate_frames = 0;
             self.rate_bytes = 0;
         }
+        if self.retry_at.is_some_and(|when| Instant::now() >= when) {
+            self.connect(ctx);
+        }
+    }
+
+    fn switch_desktop(&mut self, ctx: &egui::Context) {
+        if self.retries >= 6 {
+            self.end("Windows 桌面切换超时，请重连。".into());
+            return;
+        }
+        self.connection = None;
+        self.display = None;
+        self.texture = None;
+        self.size = None;
+        self.input = InputState::default();
+        self.notice.clear();
+        self.retries += 1;
+        // 让上一段远控先释放桌面资源，切换期间也不保留已失效的键鼠焦点。
+        let delay = Duration::from_millis(420);
+        self.retry_at = Some(Instant::now() + delay);
+        ctx.request_repaint_after(delay);
     }
 
     fn toolbar(&mut self, ctx: &egui::Context) {
@@ -312,7 +411,9 @@ impl Viewer {
                     ui.label(RichText::new(&self.name).size(20.0).strong());
                     ui.label(RichText::new("灰度远控").color(ACCENT));
                     ui.separator();
-                    if let Some(display) = &self.display {
+                    if let Some(display) = &self.display
+                        && !self.locked
+                    {
                         egui::ComboBox::from_id_salt("resolution")
                             .selected_text(format!("桌面 {}", display.size))
                             .width(164.0)
@@ -351,7 +452,7 @@ impl Viewer {
                     {
                         self.toggle_fullscreen(ctx);
                     }
-                    if self.connection.is_none() {
+                    if self.connection.is_none() && self.retry_at.is_none() {
                         if ui.button("重新连接").clicked() {
                             self.connect(ctx);
                         }
@@ -407,7 +508,9 @@ impl Viewer {
                         );
                     } else if self.size.is_some() {
                         ui.label(
-                            RichText::new(if self.input.active {
+                            RichText::new(if self.locked {
+                                "Windows 锁屏 · 请在画面中手动解锁"
+                            } else if self.input.active {
                                 "键鼠已接入 · F11 全屏"
                             } else {
                                 "点击画面开始键鼠操作"
@@ -464,11 +567,13 @@ impl Viewer {
         } else {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
-                    if self.connection.is_some() {
+                    if self.connection.is_some() || self.retry_at.is_some() {
                         ui.spinner();
                     }
                     ui.label(
-                        RichText::new(if self.display.is_some() {
+                        RichText::new(if self.retry_at.is_some() {
+                            "正在切换 Windows 桌面"
+                        } else if self.display.is_some() {
                             "正在接收画面"
                         } else if self.connection.is_some() {
                             "正在连接远控桌面"
